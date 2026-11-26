@@ -38,15 +38,38 @@ export interface InitiatePaymentInput {
   cancelUrl: string;
   /** URL de notification serveur (webhook). */
   notifyUrl: string;
+  /** Canal choisi par le client (agrégateurs multi-canaux ex. BisoPay : MTN_MOMO, CARD…). */
+  channel?: string | null;
+  /** Code pays ISO-2 (ex. CM, CI, SN). */
+  country?: string | null;
+  /** Numéro Mobile Money au format international (sans +). */
+  msisdn?: string | null;
 }
 
 export interface InitiatePaymentResult {
   /** Référence de rapprochement (la nôtre ou celle de la passerelle). */
   reference: string;
-  /** URL de la page de paiement à présenter au client. */
-  checkoutUrl: string;
-  /** Identifiant propre à la passerelle (session Stripe, référence NotchPay…). */
+  /** URL de la page de paiement à présenter au client (null pour Mobile Money push / virement). */
+  checkoutUrl: string | null;
+  /** Identifiant propre à la passerelle (session Stripe, référence NotchPay, transactionId BisoPay…). */
   providerReference?: string | null;
+  /** Statut initial retourné par la passerelle (pour les paiements synchrones ou push). */
+  status?: 'paid' | 'processing' | 'awaiting_validation' | 'failed';
+  /** Canal utilisé (ex. MTN_MOMO, ORANGE_MONEY, CARD). */
+  channel?: string | null;
+  /** Référence bancaire à afficher (ex. BisoPay BANK_TRANSFER). */
+  bankTransferRef?: string | null;
+  /** Environnement utilisé ('SANDBOX' | 'LIVE'). */
+  environment?: 'SANDBOX' | 'LIVE';
+  /** Détail des frais calculés par la passerelle. */
+  feeBreakdown?: {
+    fee?: number;
+    customer_fee?: number;
+    merchant_fee?: number;
+    total_charged?: number;
+    net_credited?: number;
+  } | null;
+  failureReason?: string | null;
   raw?: Record<string, any>;
 }
 
@@ -55,6 +78,8 @@ export type ProviderPaymentStatus = 'paid' | 'pending' | 'failed';
 export interface VerifyPaymentInput {
   reference: string;
   providerReference?: string | null;
+  /** Dernier payload connu (permet de retrouver l'environnement SANDBOX/LIVE). */
+  payload?: Record<string, any> | null;
 }
 
 export interface VerifyPaymentResult {

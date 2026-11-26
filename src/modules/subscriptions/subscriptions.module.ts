@@ -16,6 +16,7 @@ import { PaymentMethodsService } from './payment/payment-methods.service';
 import { PaymentProviderRegistry } from './payment/payment-provider.registry';
 import { PaymentWebhooksService } from './payment/payment-webhooks.service';
 import { PaymentWebhooksController } from './payment/payment-webhooks.controller';
+import { BisoPayProvider } from './payment/providers/bisopay.provider';
 import { CinetPayProvider } from './payment/providers/cinetpay.provider';
 import { NotchPayProvider } from './payment/providers/notchpay.provider';
 import { StripeProvider } from './payment/providers/stripe.provider';
@@ -49,6 +50,7 @@ import { PlansModule } from '../plans/plans.module';
     PaymentProviderRegistry,
     PaymentWebhooksService,
     TestPaymentProvider,
+    BisoPayProvider,
     CinetPayProvider,
     NotchPayProvider,
     StripeProvider,

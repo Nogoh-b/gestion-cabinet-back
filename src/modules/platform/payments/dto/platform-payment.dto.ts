@@ -120,8 +120,8 @@ export class PaymentMethodDto {
   @IsOptional() @IsIn(['gateway', 'manual'])
   kind?: 'gateway' | 'manual';
 
-  @IsOptional() @IsIn(['cinetpay', 'notchpay', 'stripe'])
-  provider?: 'cinetpay' | 'notchpay' | 'stripe';
+  @IsOptional() @IsIn(['bisopay', 'cinetpay', 'notchpay', 'stripe'])
+  provider?: 'bisopay' | 'cinetpay' | 'notchpay' | 'stripe';
 
   @IsOptional() @IsIn(['sandbox', 'live'])
   mode?: 'sandbox' | 'live';
@@ -147,4 +147,10 @@ export class PaymentMethodDto {
   /** Secrets en clair (jamais renvoyés) ; vide/masqué = inchangé ; null = effacé. */
   @IsOptional() @IsObject()
   secrets?: Record<string, string | null>;
+}
+
+export class SetPaymentMethodModeDto {
+  @ApiProperty({ enum: ['sandbox', 'live'] })
+  @IsIn(['sandbox', 'live'])
+  mode: 'sandbox' | 'live';
 }

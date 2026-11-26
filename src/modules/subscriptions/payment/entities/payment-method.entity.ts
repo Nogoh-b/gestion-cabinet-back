@@ -7,7 +7,7 @@ import {
 } from 'typeorm';
 
 export type PaymentMethodKind = 'gateway' | 'manual';
-export type PaymentProviderCode = 'cinetpay' | 'notchpay' | 'stripe' | 'test';
+export type PaymentProviderCode = 'bisopay' | 'cinetpay' | 'notchpay' | 'stripe' | 'test';
 export type PaymentMode = 'sandbox' | 'live';
 
 /**

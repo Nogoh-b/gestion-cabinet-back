@@ -7,6 +7,11 @@ import { createHmac } from 'crypto';
 import { StripeProvider, verifyStripeSignature, toMinorUnits } from './stripe.provider';
 import { NotchPayProvider } from './notchpay.provider';
 import { CinetPayProvider } from './cinetpay.provider';
+import {
+  BisoPayProvider,
+  selectBisoPaySecretKey,
+  verifyBisoPaySignature,
+} from './bisopay.provider';
 
 const hmac = (secret: string, payload: string | Buffer) =>
   createHmac('sha256', secret).update(payload).digest('hex');
@@ -87,6 +92,90 @@ describe('CinetPay', () => {
 
   it('ignore le ping de vérification d’URL', async () => {
     const parsed = await new CinetPayProvider().parseWebhook({ headers: {}, rawBody: null, body: {} }, ctx);
+    expect(parsed.ignore).toBe(true);
+  });
+});
+
+describe('BisoPay', () => {
+  const sandboxSecret = 'whsec_sandbox_123';
+  const liveSecret = 'whsec_live_456';
+  const ctx = {
+    methodCode: 'bisopay',
+    mode: 'sandbox' as const,
+    secrets: {
+      sandbox_secret_key: 'sk_test_abc',
+      sandbox_webhook_secret: sandboxSecret,
+      live_secret_key: 'sk_live_xyz',
+      live_webhook_secret: liveSecret,
+    },
+    publicConfig: { default_country: 'CM' },
+  };
+  const payload = {
+    id: 'evt_bp_1',
+    event: 'payment.success',
+    environment: 'SANDBOX',
+    livemode: false,
+    data: {
+      transaction_id: 'TR-1794561131258-LCP8J8',
+      external_order_id: 'KS42-ABCD',
+      channel: 'MTN_MOMO',
+      status: 'success',
+    },
+  };
+  const raw = Buffer.from(JSON.stringify(payload));
+  const now = 1_800_000_000;
+
+  it('vérifie la signature X-BisoPay-Signature (HMAC-SHA256 + fenêtre 5 min)', () => {
+    const header = `t=${now},v1=${hmac(sandboxSecret, `${now}.${raw.toString()}`)}`;
+    expect(verifyBisoPaySignature(header, raw, sandboxSecret, now + 15)).toBe(true);
+    expect(verifyBisoPaySignature(header, raw, sandboxSecret, now + 600)).toBe(false);
+    expect(verifyBisoPaySignature(header, Buffer.from('{"id":"tampered"}'), sandboxSecret, now)).toBe(false);
+  });
+
+  it('sélectionne automatiquement la clé secrète et le secret webhook selon SANDBOX vs LIVE', async () => {
+    expect(selectBisoPaySecretKey(ctx.secrets, 'SANDBOX')).toBe('sk_test_abc');
+    expect(selectBisoPaySecretKey(ctx.secrets, 'LIVE')).toBe('sk_live_xyz');
+
+    const livePayload = { ...payload, id: 'evt_bp_live', environment: 'LIVE', livemode: true };
+    const liveRaw = Buffer.from(JSON.stringify(livePayload));
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = `t=${ts},v1=${hmac(liveSecret, `${ts}.${liveRaw.toString()}`)}`;
+
+    // Même si la méthode est en mode sandbox, un webhook LIVE entrant est vérifié avec live_webhook_secret.
+    const parsed = await new BisoPayProvider().parseWebhook(
+      {
+        headers: {
+          'x-bisopay-signature': sig,
+          'x-bisopay-event': 'payment.success',
+          'x-bisopay-environment': 'LIVE',
+        },
+        rawBody: liveRaw,
+        body: livePayload,
+      },
+      ctx,
+    );
+    expect(parsed.signatureValid).toBe(true);
+    expect(parsed.ignore).toBe(false);
+    expect(parsed.reference).toBe('KS42-ABCD');
+    expect(parsed.providerReference).toBe('TR-1794561131258-LCP8J8');
+  });
+
+  it('ignore les événements payout.* et rejette une signature falsifiée', async () => {
+    const payoutPayload = { ...payload, event: 'payout.success' };
+    const payoutRaw = Buffer.from(JSON.stringify(payoutPayload));
+    const parsed = await new BisoPayProvider().parseWebhook(
+      {
+        headers: {
+          'x-bisopay-signature': `t=${Math.floor(Date.now() / 1000)},v1=bad`,
+          'x-bisopay-event': 'payout.success',
+          'x-bisopay-environment': 'SANDBOX',
+        },
+        rawBody: payoutRaw,
+        body: payoutPayload,
+      },
+      ctx,
+    );
+    expect(parsed.signatureValid).toBe(false);
     expect(parsed.ignore).toBe(true);
   });
 });

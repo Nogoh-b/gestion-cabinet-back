@@ -89,18 +89,35 @@ export class PaymentWebhooksController {
   @All('return/:provider')
   async return(
     @Query('ref') ref: string | undefined,
+    @Query('transaction_id') transactionId: string | undefined,
+    @Query('ctx') ctx: string | undefined,
     @Query('cancelled') cancelled: string | undefined,
     @Req() req: any,
     @Res() res: Response,
   ) {
-    // CinetPay renvoie la référence en POST (transaction_id).
-    const reference = ref ?? req.body?.transaction_id ?? req.body?.cpm_trans_id ?? null;
-    const result = cancelled ? { status: 'cancelled' } : await this.webhooks.handleReturn(reference);
+    // CinetPay renvoie la référence en POST (transaction_id / cpm_trans_id).
+    // BisoPay ajoute `transaction_id` et `status` en query string à `return_url`.
+    const reference = ref ?? req.body?.cpm_trans_id ?? null;
+    const providerRef = transactionId ?? req.body?.transaction_id ?? null;
+    const result = cancelled
+      ? { status: 'cancelled', reference, cabinetCode: null, routingMode: null }
+      : await this.webhooks.handleReturn(reference, providerRef);
     const front = frontendPublicUrl();
+    const resolvedRef = result.reference ?? reference;
     const params = new URLSearchParams({
-      ...(reference ? { payment_ref: String(reference) } : {}),
+      ...(resolvedRef ? { payment_ref: String(resolvedRef) } : {}),
       payment_status: String(result.status),
     });
-    res.redirect(303, `${front}/abonnement?${params.toString()}`);
+    const tenantPrefix =
+      result.routingMode === 'path' && result.cabinetCode
+        ? `/t/${encodeURIComponent(result.cabinetCode)}`
+        : '';
+    const targetPath =
+      ctx === 'onboarding'
+        ? '/onboarding'
+        : ctx === 'suspended'
+          ? `${tenantPrefix}/suspended`
+          : `${tenantPrefix}/abonnement`;
+    res.redirect(303, `${front}${targetPath}?${params.toString()}`);
   }
 }
