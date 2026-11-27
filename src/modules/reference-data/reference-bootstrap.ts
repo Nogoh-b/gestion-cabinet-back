@@ -6,6 +6,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { randomUUID } from 'crypto';
+import { runWithTenantContext } from 'src/core/tenant/tenant.context';
 import {
   ReferenceRegistry,
   INITIAL_SETTING_FIELDS,
@@ -45,19 +46,76 @@ export class ReferenceBootstrap {
   async capture(): Promise<ReferenceItem[]> {
     const rows = new Map<string, any[]>(),
       repos = new Map<string, any>();
+    const ENTITY_TARGET = Symbol('reference_bootstrap_entity');
     let sequence = 0;
+    const matchValue = (actual: any, expected: any): boolean => {
+      if (expected && typeof expected === 'object' && '_type' in expected) {
+        if (expected._type === 'in') return expected._value.includes(actual);
+        if (expected._type === 'isNull')
+          return actual === null || actual === undefined;
+        if (expected._type === 'not')
+          return !matchValue(actual, expected._value);
+      }
+      return actual === expected;
+    };
+    const match = (r: any, w: any = {}): boolean =>
+      Object.entries(w ?? {}).every(([k, v]: any) => matchValue(r[k], v));
+    const tagRow = (entity: any, row: any) => {
+      if (row && typeof row === 'object' && !(ENTITY_TARGET in row)) {
+        Object.defineProperty(row, ENTITY_TARGET, {
+          value: entity,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      return row;
+    };
+    const hydrate = (
+      entity: any,
+      row: any,
+      relations?: string[],
+    ): any => {
+      if (!row || !relations?.length) return row;
+      const meta = this.registry.db.getMetadata(entity);
+      const copy = tagRow(entity, { ...row });
+      const grouped = new Map<string, string[]>();
+      for (const relPath of relations) {
+        const [head, ...rest] = relPath.split('.');
+        const nested = grouped.get(head) ?? [];
+        if (rest.length) nested.push(rest.join('.'));
+        grouped.set(head, nested);
+      }
+      for (const [prop, nested] of grouped) {
+        const rel = meta.relations.find((r) => r.propertyName === prop);
+        if (!rel) continue;
+        const targetEntity = rel.inverseEntityMetadata.target;
+        const targetRows = rows.get(rel.inverseEntityMetadata.tableName) ?? [];
+        if (rel.isOneToMany || (rel.isOneToOne && !rel.isOneToOneOwner)) {
+          const joinCol = rel.inverseRelation?.joinColumns?.[0];
+          if (!joinCol) continue;
+          const fk = joinCol.propertyName;
+          const ref = joinCol.referencedColumn?.propertyName ?? 'id';
+          const matches = targetRows
+            .filter((t) => t[fk] === row[ref])
+            .map((t) => hydrate(targetEntity, t, nested));
+          copy[prop] = rel.isOneToMany ? matches : (matches[0] ?? null);
+        } else if (rel.isManyToOne || rel.isOneToOneOwner) {
+          const joinCol = rel.joinColumns?.[0];
+          if (!joinCol) continue;
+          const fk = joinCol.propertyName;
+          const ref = joinCol.referencedColumn?.propertyName ?? 'id';
+          const found = targetRows.find((t) => t[ref] === row[fk]) ?? null;
+          copy[prop] = found ? hydrate(targetEntity, found, nested) : null;
+        }
+      }
+      return copy;
+    };
     const getRepository = (entity: any): any => {
       const meta = this.registry.db.getMetadata(entity),
         table = meta.tableName;
       if (repos.has(table)) return repos.get(table);
       const data: any[] = [];
       rows.set(table, data);
-      const match = (r: any, w: any = {}): boolean =>
-        Object.entries(w).every(([k, v]: any) =>
-          v && typeof v === 'object' && v._type === 'in'
-            ? v._value.includes(r[k])
-            : r[k] === v,
-        );
       const qb = () => {
         const filters: Array<(r: any) => boolean> = [];
         const builder: any = {
@@ -91,11 +149,22 @@ export class ReferenceBootstrap {
       const repo: any = {
         metadata: meta,
         create: (value: any = {}) =>
-          Array.isArray(value) ? value.map((v) => ({ ...v })) : { ...value },
+          Array.isArray(value)
+            ? value.map((v) => tagRow(entity, { ...v }))
+            : tagRow(entity, { ...value }),
         find: async (options: any = {}) =>
-          data.filter((r) => match(r, options.where)),
-        findOne: async (options: any = {}) =>
-          data.find((r) => match(r, options.where)) ?? null,
+          data
+            .filter((r) => match(r, options.where))
+            .map((r) => hydrate(entity, r, options.relations)),
+        findOne: async (options: any = {}) => {
+          const found = data.find((r) => match(r, options.where)) ?? null;
+          return found ? hydrate(entity, found, options.relations) : null;
+        },
+        findOneOrFail: async (options: any = {}) => {
+          const found = await repo.findOne(options);
+          if (!found) throw new Error(`Entité introuvable dans ${table}`);
+          return found;
+        },
         findOneBy: async (where: any) =>
           data.find((r) => match(r, where)) ?? null,
         count: async () => data.length,
@@ -103,7 +172,7 @@ export class ReferenceBootstrap {
         save: async (value: any): Promise<any> => {
           if (Array.isArray(value))
             return Promise.all(value.map((v) => repo.save(v)));
-          const row = value;
+          const row = tagRow(entity, value);
           if (!row.id)
             row.id =
               meta.primaryColumns[0]?.generationStrategy === 'uuid'
@@ -119,7 +188,7 @@ export class ReferenceBootstrap {
           const i = data.findIndex((r) => r.id === row.id);
           if (i < 0) data.push(row);
           else Object.assign(data[i], row);
-          return row;
+          return i < 0 ? row : data[i];
         },
         update: async (id: any, patch: any) => {
           const row = data.find((r) =>
@@ -128,42 +197,96 @@ export class ReferenceBootstrap {
           if (row) Object.assign(row, patch);
           return { affected: row ? 1 : 0 };
         },
+        delete: async (criteria: any) => {
+          const before = data.length;
+          for (let i = data.length - 1; i >= 0; i--) {
+            if (
+              typeof criteria === 'object'
+                ? match(data[i], criteria)
+                : data[i].id === criteria
+            ) {
+              data.splice(i, 1);
+            }
+          }
+          return { affected: before - data.length };
+        },
         remove: async (row: any) => {
-          const i = data.indexOf(row);
+          if (Array.isArray(row)) {
+            await Promise.all(row.map((r) => repo.remove(r)));
+            return row;
+          }
+          const i = data.findIndex((r) => r === row || r.id === row?.id);
           if (i >= 0) data.splice(i, 1);
+          return row;
         },
       };
       repos.set(table, repo);
       return repo;
     };
+    const resolveTarget = (entity: any) => {
+      const sample = Array.isArray(entity) ? entity[0] : entity;
+      const target = sample?.[ENTITY_TARGET] ?? sample?.constructor;
+      if (!target || target === Object) {
+        throw new Error('Impossible de résoudre le repository en mémoire');
+      }
+      return target;
+    };
+    const manager: any = {
+      getRepository,
+      create: (entity: any, value?: any) => getRepository(entity).create(value),
+      find: (entity: any, options?: any) => getRepository(entity).find(options),
+      findOne: (entity: any, options?: any) =>
+        getRepository(entity).findOne(options),
+      findOneOrFail: (entity: any, options?: any) =>
+        getRepository(entity).findOneOrFail(options),
+      findOneBy: (entity: any, where?: any) =>
+        getRepository(entity).findOneBy(where),
+      save: (entityOrTarget: any, maybeValue?: any) =>
+        maybeValue !== undefined
+          ? getRepository(entityOrTarget).save(maybeValue)
+          : getRepository(resolveTarget(entityOrTarget)).save(entityOrTarget),
+      update: (entity: any, id: any, patch: any) =>
+        getRepository(entity).update(id, patch),
+      delete: (entity: any, criteria: any) =>
+        getRepository(entity).delete(criteria),
+      remove: (entityOrTarget: any, maybeValue?: any) =>
+        maybeValue !== undefined
+          ? getRepository(entityOrTarget).remove(maybeValue)
+          : getRepository(resolveTarget(entityOrTarget)).remove(entityOrTarget),
+    };
     const fake = {
       getRepository,
       getMetadata: (entity: any) => this.registry.db.getMetadata(entity),
-    } as DataSource;
-    await new PermissionSeeder(getRepository(Permission)).seed();
-    const seeds = [
-      JurisdictionSeeder,
-      DocumentCategorySeeder,
-      DocumentTypeSeeder,
-      AudienceTypeSeeder,
-      TypeCustomerSeeder,
-      InvoiceTypeSeeder,
-      ProcedureTypeSeeder,
-      ProcedureSubtypeSeeder,
-      DefaultProcedureTemplateSeeder,
-      ProcedureTemplateSeeder,
-      PdfTemplateSeeder,
-      MailTemplateSeeder,
-      MailComposerTemplateSeeder,
-      TemplateBlockSeeder,
-    ];
-    for (const Seeder of seeds) await new Seeder().run(fake, {} as any);
-    await new ActionCatalogService(
-      getRepository(ActionFamily),
-      getRepository(ActionDefinition),
-      getRepository(RecommendationRule),
-      fake,
-    ).ensureDefaults(true);
+      manager,
+      transaction: async <T>(cb: (em: any) => Promise<T>): Promise<T> =>
+        cb(manager),
+    } as unknown as DataSource;
+    await runWithTenantContext(1, async () => {
+      await new PermissionSeeder(getRepository(Permission)).seed();
+      const seeds = [
+        JurisdictionSeeder,
+        DocumentCategorySeeder,
+        DocumentTypeSeeder,
+        AudienceTypeSeeder,
+        TypeCustomerSeeder,
+        InvoiceTypeSeeder,
+        ProcedureTypeSeeder,
+        ProcedureSubtypeSeeder,
+        DefaultProcedureTemplateSeeder,
+        ProcedureTemplateSeeder,
+        PdfTemplateSeeder,
+        MailTemplateSeeder,
+        MailComposerTemplateSeeder,
+        TemplateBlockSeeder,
+      ];
+      for (const Seeder of seeds) await new Seeder().run(fake, {} as any);
+      await new ActionCatalogService(
+        getRepository(ActionFamily),
+        getRepository(ActionDefinition),
+        getRepository(RecommendationRule),
+        fake,
+      ).ensureDefaults(true);
+    });
     const items: ReferenceItem[] = [],
       byLocal = new Map<string, ReferenceItem>();
     const pending: Array<{ item: ReferenceItem; row: any; kind: string }> = [];
@@ -195,6 +318,8 @@ export class ReferenceBootstrap {
         if (Object.hasOwn(values, 'is_active'))
           item.active = !!values.is_active;
         if (Object.hasOwn(values, 'isActive')) item.active = !!values.isActive;
+        if (row.lifecycleStatus !== undefined)
+          item.active = row.lifecycleStatus !== 'RETIRED';
         if (kind === 'permissions') {
           item.active = !RESERVED_PERMISSIONS.includes(item.key);
           values.status = 1;

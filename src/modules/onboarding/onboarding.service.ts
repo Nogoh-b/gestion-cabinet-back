@@ -197,18 +197,21 @@ export class OnboardingService {
           });
           await this.employeeRepo.save(employeeDraft);
 
-          // 2d. Rôle admin (cherché globalement — UserRole n'est pas tenant-scoped)
+          // 2d. Rôle admin du nouveau cabinet (créé par CabinetSubscriber / ReferenceDataService)
           const adminRole = await this.roleRepo.findOne({
             where: { code: 'admin' },
           });
-          if (adminRole) {
-            const assignment = this.assignmentRepo.create({
-              user_id: savedUser.id,
-              role_id: adminRole.id,
-              status: 1,
-            });
-            await this.assignmentRepo.save(assignment);
+          if (!adminRole) {
+            throw new Error(
+              `Initialisation du cabinet incomplète : rôle "admin" introuvable pour le cabinet #${cabinet.id}`,
+            );
           }
+          const assignment = this.assignmentRepo.create({
+            user_id: savedUser.id,
+            role_id: adminRole.id,
+            status: 1,
+          });
+          await this.assignmentRepo.save(assignment);
 
           // ── 2e. Abonnement + échéance de facturation ─────────────────────
           // Crée l'abonnement selon la politique configurée (essai 30j par
