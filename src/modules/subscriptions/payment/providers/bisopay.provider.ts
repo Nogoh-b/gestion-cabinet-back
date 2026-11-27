@@ -197,9 +197,9 @@ function cleanMsisdn(raw: string | null | undefined): string {
  * BisoPay (agrégateur multi-opérateurs CEMAC/UEMOA : MTN MoMo, Orange Money,
  * Wave, Moov, Airtel, Carte bancaire, PayPal, Virement bancaire).
  *
- * Double jeu de clés chiffrées :
- *  - Sandbox : `sandbox_public_key`, `sandbox_secret_key` (`sk_test_…`), `sandbox_webhook_secret`
- *  - Live    : `live_public_key`, `live_secret_key` (`sk_live_…`), `live_webhook_secret`
+ * Double jeu de clés chiffrées (seules les clés secrètes `sk_` sont requises par l'API serveur) :
+ *  - Sandbox : `sandbox_secret_key` (`sk_test_…`), `sandbox_webhook_secret` (facultatif)
+ *  - Live    : `live_secret_key` (`sk_live_…`), `live_webhook_secret` (facultatif)
  *
  * Le basculement Sandbox ↔ Live depuis la console plateforme change immédiatement
  * la clé utilisée sans ré-saisie, tout en continuant de vérifier correctement

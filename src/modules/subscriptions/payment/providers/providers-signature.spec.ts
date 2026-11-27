@@ -12,6 +12,7 @@ import {
   selectBisoPaySecretKey,
   verifyBisoPaySignature,
 } from './bisopay.provider';
+import { PROVIDER_SECRET_FIELDS } from '../payment-methods.service';
 
 const hmac = (secret: string, payload: string | Buffer) =>
   createHmac('sha256', secret).update(payload).digest('hex');
@@ -177,5 +178,16 @@ describe('BisoPay', () => {
     );
     expect(parsed.signatureValid).toBe(false);
     expect(parsed.ignore).toBe(true);
+  });
+
+  it('n’exige que sk_test_ / sk_live_ (aucune clé publique pk_, secret webhook facultatif)', () => {
+    const spec = PROVIDER_SECRET_FIELDS.bisopay;
+    const keys = spec.fields.map((f) => f.key);
+    expect(keys).not.toContain('sandbox_public_key');
+    expect(keys).not.toContain('live_public_key');
+    expect(spec.requiredByMode).toEqual({
+      sandbox: ['sandbox_secret_key'],
+      live: ['live_secret_key'],
+    });
   });
 });

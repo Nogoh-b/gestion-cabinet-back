@@ -42,17 +42,15 @@ export const PROVIDER_SECRET_FIELDS: Record<
 > = {
   bisopay: {
     fields: [
-      { key: 'sandbox_public_key', label: 'Clé publique Test (pk_test_…)', group: 'sandbox', placeholder: 'pk_test_…' },
       { key: 'sandbox_secret_key', label: 'Clé secrète Test (sk_test_…)', group: 'sandbox', placeholder: 'sk_test_…' },
-      { key: 'sandbox_webhook_secret', label: 'Secret webhook Test (whsec_…)', group: 'sandbox', placeholder: 'whsec_…' },
-      { key: 'live_public_key', label: 'Clé publique Live (pk_live_…)', group: 'live', placeholder: 'pk_live_…' },
+      { key: 'sandbox_webhook_secret', label: 'Secret webhook Test (facultatif)', group: 'sandbox', placeholder: 'Secret de signature webhook' },
       { key: 'live_secret_key', label: 'Clé secrète Live (sk_live_…)', group: 'live', placeholder: 'sk_live_…' },
-      { key: 'live_webhook_secret', label: 'Secret webhook Live (whsec_…)', group: 'live', placeholder: 'whsec_…' },
+      { key: 'live_webhook_secret', label: 'Secret webhook Live (facultatif)', group: 'live', placeholder: 'Secret de signature webhook' },
     ],
     required: [],
     requiredByMode: {
-      sandbox: ['sandbox_secret_key', 'sandbox_webhook_secret'],
-      live: ['live_secret_key', 'live_webhook_secret'],
+      sandbox: ['sandbox_secret_key'],
+      live: ['live_secret_key'],
     },
   },
   cinetpay: {
@@ -390,12 +388,6 @@ export class PaymentMethodsService {
           }
           if (key === 'live_secret_key' && !cleaned.startsWith('sk_live_')) {
             throw new BadRequestException('La clé secrète BisoPay Live doit commencer par sk_live_.');
-          }
-          if (key === 'sandbox_public_key' && !cleaned.startsWith('pk_test_')) {
-            throw new BadRequestException('La clé publique BisoPay Test doit commencer par pk_test_.');
-          }
-          if (key === 'live_public_key' && !cleaned.startsWith('pk_live_')) {
-            throw new BadRequestException('La clé publique BisoPay Live doit commencer par pk_live_.');
           }
         }
         next[key] = cleaned;
