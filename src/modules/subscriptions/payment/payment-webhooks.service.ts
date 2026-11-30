@@ -97,16 +97,33 @@ export class PaymentWebhooksService {
   }
 
   /** Retour navigateur : vérifie la transaction (best effort) avant redirection. */
-  async handleReturn(reference: string | null) {
-    if (!reference) return { status: 'unknown', cabinetId: null };
-    const payment = await this.subscriptions.findPaymentByReference(reference, null);
-    if (!payment) return { status: 'unknown', cabinetId: null };
+  async handleReturn(reference: string | null, providerReference: string | null = null) {
+    if (!reference && !providerReference) {
+      return { status: 'unknown', cabinetId: null, reference: null, cabinetCode: null, routingMode: null };
+    }
+    const payment = await this.subscriptions.findPaymentByReference(reference, providerReference);
+    if (!payment) {
+      return { status: 'unknown', cabinetId: null, reference, cabinetCode: null, routingMode: null };
+    }
+    const cabinet = await this.subscriptions.findCabinetRouting(payment.cabinet_id);
     try {
       const status = await this.subscriptions.reconcilePayment(payment);
-      return { status, cabinetId: payment.cabinet_id };
+      return {
+        status,
+        cabinetId: payment.cabinet_id,
+        reference: payment.reference ?? reference,
+        cabinetCode: cabinet?.code ?? null,
+        routingMode: cabinet?.routing_mode ?? null,
+      };
     } catch (error) {
-      this.logger.warn(`[Retour paiement] ${reference} : ${(error as Error).message}`);
-      return { status: payment.status, cabinetId: payment.cabinet_id };
+      this.logger.warn(`[Retour paiement] ${payment.reference ?? providerReference} : ${(error as Error).message}`);
+      return {
+        status: payment.status,
+        cabinetId: payment.cabinet_id,
+        reference: payment.reference ?? reference,
+        cabinetCode: cabinet?.code ?? null,
+        routingMode: cabinet?.routing_mode ?? null,
+      };
     }
   }
 }

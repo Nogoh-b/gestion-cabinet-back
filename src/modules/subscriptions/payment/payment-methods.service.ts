@@ -22,11 +22,37 @@ import { isPaymentTestEnabled } from './payment-test-mode';
 
 export const PAYMENT_SECRET_ENV = 'PAYMENT_CONFIG_ENCRYPTION_KEY';
 
+export interface ProviderSecretFieldSpec {
+  key: string;
+  label: string;
+  group?: PaymentMode;
+  placeholder?: string;
+}
+
+export interface ProviderSecretSpec {
+  fields: ProviderSecretFieldSpec[];
+  required: string[];
+  requiredByMode?: Record<PaymentMode, string[]>;
+}
+
 /** Secrets attendus par passerelle (et ceux obligatoires pour l'activer). */
 export const PROVIDER_SECRET_FIELDS: Record<
   Exclude<PaymentProviderCode, 'test'>,
-  { fields: { key: string; label: string }[]; required: string[] }
+  ProviderSecretSpec
 > = {
+  bisopay: {
+    fields: [
+      { key: 'sandbox_secret_key', label: 'Clé secrète Test (sk_test_…)', group: 'sandbox', placeholder: 'sk_test_…' },
+      { key: 'sandbox_webhook_secret', label: 'Secret webhook Test (facultatif)', group: 'sandbox', placeholder: 'Secret de signature webhook' },
+      { key: 'live_secret_key', label: 'Clé secrète Live (sk_live_…)', group: 'live', placeholder: 'sk_live_…' },
+      { key: 'live_webhook_secret', label: 'Secret webhook Live (facultatif)', group: 'live', placeholder: 'Secret de signature webhook' },
+    ],
+    required: [],
+    requiredByMode: {
+      sandbox: ['sandbox_secret_key'],
+      live: ['live_secret_key'],
+    },
+  },
   cinetpay: {
     fields: [
       { key: 'apikey', label: 'Clé API (apikey)' },
@@ -52,7 +78,7 @@ export const PROVIDER_SECRET_FIELDS: Record<
   },
 };
 
-const PROVIDERS: PaymentProviderCode[] = ['cinetpay', 'notchpay', 'stripe'];
+const PROVIDERS: PaymentProviderCode[] = ['bisopay', 'cinetpay', 'notchpay', 'stripe'];
 
 /** Moyen « test » virtuel, proposé uniquement hors production. */
 export const TEST_METHOD_CODE = 'test';
@@ -79,6 +105,7 @@ export interface PublicPaymentMethod {
   label: string;
   kind: PaymentMethodKind;
   provider: PaymentProviderCode | null;
+  mode?: PaymentMode;
   public_config: Record<string, any>;
   currencies: string[];
   min_amount: number;
@@ -233,7 +260,7 @@ export class PaymentMethodsService {
     const kind = input.kind ?? 'manual';
     const provider = kind === 'gateway' ? input.provider ?? null : null;
     if (kind === 'gateway' && (!provider || !PROVIDERS.includes(provider))) {
-      throw new BadRequestException('Passerelle inconnue (cinetpay, notchpay ou stripe).');
+      throw new BadRequestException('Passerelle inconnue (bisopay, cinetpay, notchpay ou stripe).');
     }
     const method = this.repo.create({
       code,
@@ -285,6 +312,19 @@ export class PaymentMethodsService {
     return this.findForPlatform(id);
   }
 
+  /** Bascule rapide Sandbox (test) ↔ Production (live) depuis la console plateforme. */
+  async setMode(id: number, mode: PaymentMode) {
+    const method = await this.loadWithSecrets(id);
+    if (method.kind !== 'gateway') {
+      throw new BadRequestException('Seule une passerelle en ligne dispose d’un mode Sandbox / Production.');
+    }
+    const before = this.toPlatformView(method);
+    method.mode = mode;
+    if (method.is_active) this.assertActivable(method);
+    await this.repo.save(method);
+    return { before, after: await this.findForPlatform(id) };
+  }
+
   // ── Helpers ────────────────────────────────────────────────────────────────
 
   private async loadWithSecrets(id: number): Promise<PaymentMethod> {
@@ -297,14 +337,22 @@ export class PaymentMethodsService {
     return method;
   }
 
+  private requiredKeysFor(
+    provider: Exclude<PaymentProviderCode, 'test'>,
+    mode: PaymentMode,
+  ): string[] {
+    const spec = PROVIDER_SECRET_FIELDS[provider];
+    return spec.requiredByMode?.[mode] ?? spec.required;
+  }
+
   private assertActivable(method: PaymentMethod) {
     if (method.kind !== 'gateway' || !method.provider || method.provider === 'test') return;
-    const spec = PROVIDER_SECRET_FIELDS[method.provider];
+    const required = this.requiredKeysFor(method.provider, method.mode);
     const secrets = this.readSecrets(method.secret_config);
-    const missing = spec.required.filter((k) => !secrets[k]);
+    const missing = required.filter((k) => !secrets[k]);
     if (missing.length) {
       throw new BadRequestException(
-        `Configuration incomplète pour activer ${method.label} : ${missing.join(', ')}.`,
+        `Configuration incomplète pour activer ${method.label} en mode ${method.mode === 'live' ? 'Production' : 'Sandbox'} : ${missing.join(', ')}.`,
       );
     }
   }
@@ -333,7 +381,16 @@ export class PaymentMethodsService {
       if (value === null) {
         delete next[key];
       } else if (typeof value === 'string' && value.trim() && !value.startsWith('••••')) {
-        next[key] = value.trim();
+        const cleaned = value.trim();
+        if (provider === 'bisopay') {
+          if (key === 'sandbox_secret_key' && !cleaned.startsWith('sk_test_')) {
+            throw new BadRequestException('La clé secrète BisoPay Test doit commencer par sk_test_.');
+          }
+          if (key === 'live_secret_key' && !cleaned.startsWith('sk_live_')) {
+            throw new BadRequestException('La clé secrète BisoPay Live doit commencer par sk_live_.');
+          }
+        }
+        next[key] = cleaned;
       }
     }
     if (!Object.keys(next).length) return null;
@@ -353,6 +410,7 @@ export class PaymentMethodsService {
       label: m.label,
       kind: m.kind,
       provider: m.provider,
+      ...(m.kind === 'gateway' ? { mode: m.mode } : {}),
       public_config: m.public_config ?? {},
       currencies: m.currencies ?? ['XAF'],
       min_amount: Number(m.min_amount ?? 0),
@@ -363,15 +421,28 @@ export class PaymentMethodsService {
     const secrets = this.readSecrets(m.secret_config ?? null);
     const spec =
       m.provider && m.provider !== 'test' ? PROVIDER_SECRET_FIELDS[m.provider] : null;
+    const requiredForCurrentMode =
+      m.provider && m.provider !== 'test' ? this.requiredKeysFor(m.provider, m.mode) : [];
+    const modeReady =
+      m.provider && m.provider !== 'test' && spec?.requiredByMode
+        ? {
+            sandbox: spec.requiredByMode.sandbox.every((k) => !!secrets[k]),
+            live: spec.requiredByMode.live.every((k) => !!secrets[k]),
+          }
+        : undefined;
     const { secret_config: _omit, ...rest } = m as any;
     return {
       ...rest,
       fee_percent: Number(m.fee_percent ?? 0),
       fee_fixed: Number(m.fee_fixed ?? 0),
       min_amount: Number(m.min_amount ?? 0),
+      ...(modeReady ? { mode_ready: modeReady } : {}),
       secret_fields: (spec?.fields ?? []).map((f) => ({
         ...f,
-        required: spec?.required.includes(f.key) ?? false,
+        required: requiredForCurrentMode.includes(f.key),
+        required_for_group: f.group
+          ? (spec?.requiredByMode?.[f.group]?.includes(f.key) ?? false)
+          : (spec?.required.includes(f.key) ?? false),
         configured: !!secrets[f.key],
         masked: maskSecret(secrets[f.key]),
       })),

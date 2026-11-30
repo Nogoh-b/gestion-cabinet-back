@@ -118,6 +118,11 @@ const SYSTEM_FIELDS = new Set([
   'updatedAt',
   'version',
   'lock_version',
+  'familyId',
+  'lifecycleStatus',
+  'publishedAt',
+  'retiredAt',
+  'contentHash',
 ]);
 export const RESERVED_PERMISSIONS = [
   ...PROTECTED_PERMISSION_CODES,
@@ -336,8 +341,9 @@ export class ReferenceRegistry {
         ]);
         for (const key of Object.keys(item.values))
           if (
-            !allowed.has(key) ||
-            Object.hasOwn(this.relationFields(item.kind), key)
+            !(item.kind === 'procedure_templates' && key === 'isActive') &&
+            (!allowed.has(key) ||
+              Object.hasOwn(this.relationFields(item.kind), key))
           )
             errors.push(id + ': champ non modifiable ' + key);
         for (const [field, link] of Object.entries(item.links ?? {})) {

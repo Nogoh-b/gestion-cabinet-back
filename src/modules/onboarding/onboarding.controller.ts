@@ -43,11 +43,10 @@ export class OnboardingController {
         refreshToken: result.refresh_token,
       });
     }
-    const {
-      access_token: _accessToken,
-      refresh_token: _refreshToken,
-      ...body
-    } = result;
+    // Le front envoie encore le jeton en Bearer (localStorage) : access_token
+    // reste dans la réponse tant qu'il n'est pas passé aux cookies. Le jeton
+    // de renouvellement, lui, ne voyage que par cookie HttpOnly.
+    const { refresh_token: _refreshToken, ...body } = result;
     return body;
   }
 

@@ -236,18 +236,21 @@ export class OnboardingService {
           });
           await this.employeeRepo.save(employeeDraft);
 
-          // 2d. Rôle admin (cherché globalement — UserRole n'est pas tenant-scoped)
+          // 2d. Rôle admin du nouveau cabinet (créé par CabinetSubscriber / ReferenceDataService)
           const adminRole = await this.roleRepo.findOne({
             where: { code: 'admin' },
           });
-          if (adminRole) {
-            const assignment = this.assignmentRepo.create({
-              user_id: savedUser.id,
-              role_id: adminRole.id,
-              status: 1,
-            });
-            await this.assignmentRepo.save(assignment);
+          if (!adminRole) {
+            throw new Error(
+              `Initialisation du cabinet incomplète : rôle "admin" introuvable pour le cabinet #${cabinet.id}`,
+            );
           }
+          const assignment = this.assignmentRepo.create({
+            user_id: savedUser.id,
+            role_id: adminRole.id,
+            status: 1,
+          });
+          await this.assignmentRepo.save(assignment);
 
           // ── 2e. Abonnement + échéance de facturation ─────────────────────
           // Crée l'abonnement selon la politique configurée (essai 30j par
@@ -287,7 +290,9 @@ export class OnboardingService {
             throw new Error('JWT_REFRESH_SECRET est obligatoire');
           }
           const [access_token, refresh_token] = await Promise.all([
-            this.jwtService.signAsync(payload, { expiresIn: '15m' }),
+            // Durée JWT_EXPIRES_IN (signOptions du JwtModule) : le front ne sait pas
+            // encore renouveler le jeton, 15 min le déconnecterait en pleine saisie.
+            this.jwtService.signAsync(payload),
             this.jwtService.signAsync(payload, {
               secret: refreshSecret,
               expiresIn: '7d',

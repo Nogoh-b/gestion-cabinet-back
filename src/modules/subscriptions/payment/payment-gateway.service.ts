@@ -8,6 +8,16 @@ import { PaymentMethod } from './entities/payment-method.entity';
 import { PaymentMethodsService, apiPublicUrl } from './payment-methods.service';
 import { PaymentProviderRegistry } from './payment-provider.registry';
 import { VerifyPaymentResult } from './payment-provider.interface';
+import { BisoPayCatalog, BisoPayProvider } from './providers/bisopay.provider';
+
+export type PaymentReturnContext = 'onboarding' | 'abonnement' | 'suspended';
+
+export interface PaymentStartOptions {
+  channel?: string | null;
+  country?: string | null;
+  msisdn?: string | null;
+  returnContext?: PaymentReturnContext | null;
+}
 
 export interface PaymentStartResult {
   payment_id: number;
@@ -15,9 +25,23 @@ export interface PaymentStartResult {
   method: string;
   provider: string | null;
   reference: string | null;
+  provider_reference?: string | null;
   checkout_url: string | null;
   amount: number;
   currency: string;
+  /** Statut renvoyé dès l'initiation (ex. BisoPay : paid, processing, awaiting_validation, failed). */
+  status?: 'pending' | 'processing' | 'awaiting_validation' | 'paid' | 'failed';
+  channel?: string | null;
+  environment?: 'SANDBOX' | 'LIVE' | null;
+  bank_transfer_ref?: string | null;
+  fee_breakdown?: {
+    fee?: number;
+    customer_fee?: number;
+    merchant_fee?: number;
+    total_charged?: number;
+    net_credited?: number;
+  } | null;
+  failure_reason?: string | null;
   /** Moyens manuels : instructions, RIB, numéros… */
   instructions: Record<string, any> | null;
 }
@@ -37,15 +61,23 @@ export class PaymentGatewayService {
   constructor(
     private readonly registry: PaymentProviderRegistry,
     private readonly methods: PaymentMethodsService,
+    private readonly bisopay: BisoPayProvider,
     @InjectRepository(SubscriptionPayment)
     private readonly payRepo: Repository<SubscriptionPayment>,
   ) {}
+
+  async getBisoPayCatalog(input: { amount?: number; currency?: string; country?: string }): Promise<BisoPayCatalog> {
+    const method = await this.methods.resolveForPayment('bisopay');
+    const ctx = await this.methods.contextFor(method);
+    return this.bisopay.getCatalog(input, ctx);
+  }
 
   async start(
     payment: SubscriptionPayment,
     method: PaymentMethod,
     customer: PaymentCustomer,
     description: string,
+    options?: PaymentStartOptions,
   ): Promise<PaymentStartResult> {
     const amount = Number(payment.amount);
     if (amount < Number(method.min_amount ?? 0)) {
@@ -75,6 +107,7 @@ export class PaymentGatewayService {
         checkout_url: null,
         amount,
         currency: payment.currency,
+        status: 'pending',
         instructions: { label: method.label, ...(method.public_config ?? {}) },
       };
     }
@@ -83,7 +116,11 @@ export class PaymentGatewayService {
     const ctx = await this.methods.contextFor(method);
     const reference = `KS${payment.id}-${randomBytes(4).toString('hex').toUpperCase()}`;
     const api = apiPublicUrl();
-    const returnBase = `${api}/payments/return/${provider.name}?ref=${encodeURIComponent(reference)}`;
+    const ctxSuffix =
+      options?.returnContext && ['onboarding', 'abonnement', 'suspended'].includes(options.returnContext)
+        ? `&ctx=${encodeURIComponent(options.returnContext)}`
+        : '';
+    const returnBase = `${api}/payments/return/${provider.name}?ref=${encodeURIComponent(reference)}${ctxSuffix}`;
     const res = await provider.initiate(
       {
         paymentId: payment.id,
@@ -97,6 +134,9 @@ export class PaymentGatewayService {
           provider.name === 'stripe' ? `${returnBase}&session_id={CHECKOUT_SESSION_ID}` : returnBase,
         cancelUrl: `${returnBase}&cancelled=1`,
         notifyUrl: `${api}/payments/webhooks/${provider.name}`,
+        channel: options?.channel ?? null,
+        country: options?.country ?? null,
+        msisdn: options?.msisdn ?? null,
       },
       ctx,
     );
@@ -104,6 +144,12 @@ export class PaymentGatewayService {
     payment.reference = res.reference;
     payment.provider_reference = res.providerReference ?? null;
     payment.checkout_url = res.checkoutUrl?.slice(0, 512) ?? null;
+    if (res.feeBreakdown?.fee !== undefined && Number.isFinite(res.feeBreakdown.fee)) {
+      payment.fee_amount = Math.round(res.feeBreakdown.fee * 100) / 100;
+    }
+    if (res.status === 'failed' && res.failureReason) {
+      payment.failure_reason = String(res.failureReason).slice(0, 255);
+    }
     payment.provider_payload = res.raw ?? null;
     await this.payRepo.save(payment);
     return {
@@ -112,9 +158,16 @@ export class PaymentGatewayService {
       method: method.code,
       provider: provider.name,
       reference: res.reference,
-      checkout_url: res.checkoutUrl,
+      provider_reference: res.providerReference ?? null,
+      checkout_url: res.checkoutUrl ?? null,
       amount,
       currency: payment.currency,
+      status: res.status ?? 'processing',
+      channel: res.channel ?? options?.channel ?? null,
+      environment: res.environment ?? null,
+      bank_transfer_ref: res.bankTransferRef ?? null,
+      fee_breakdown: res.feeBreakdown ?? null,
+      failure_reason: res.failureReason ?? null,
       instructions: null,
     };
   }
@@ -133,7 +186,11 @@ export class PaymentGatewayService {
     if (!method) return null;
     const ctx = await this.methods.contextFor(method);
     return provider.verify(
-      { reference: payment.reference, providerReference: payment.provider_reference },
+      {
+        reference: payment.reference,
+        providerReference: payment.provider_reference,
+        payload: payment.provider_payload,
+      },
       ctx,
     );
   }

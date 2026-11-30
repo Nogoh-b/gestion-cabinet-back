@@ -5,6 +5,7 @@ import {
   Patch,
   Body,
   Param,
+  Query,
   ParseIntPipe,
   Request,
   Res,
@@ -104,23 +105,53 @@ export class SubscriptionsController {
   /** Moyens de paiement proposés (aucune donnée secrète). */
   @Get('/payment-methods')
   @ApiOperation({ summary: 'Moyens de paiement disponibles' })
-  async paymentMethods(@Request() req: any) {
+  async paymentMethods(@Request() req: any, @Query('currency') currency?: string) {
     const current = await this.service.getCurrent(this.tenantOf(req));
     return this.methods.listActiveForCabinet(
-      current.pending_payment?.currency ?? current.subscription?.currency ?? 'XAF',
+      currency || current.pending_payment?.currency || current.subscription?.currency || 'XAF',
     );
+  }
+
+  /** Catalogue temps réel BisoPay : pays, opérateurs, tarifs, numéros de test Sandbox. */
+  @Get('/payment-methods/bisopay/catalog')
+  @ApiOperation({ summary: 'Catalogue des canaux et tarifs BisoPay pour le mode actif' })
+  bisoPayCatalog(
+    @Request() req: any,
+    @Query('amount') amount?: string,
+    @Query('currency') currency?: string,
+    @Query('country') country?: string,
+  ) {
+    return this.service.getBisoPayCatalog(this.tenantOf(req), {
+      amount: amount ? Number(amount) : undefined,
+      currency,
+      country,
+    });
   }
 
   /**
    * Démarre le paiement de l'échéance due avec le moyen choisi : URL de la
-   * passerelle (en ligne) ou instructions (moyen manuel).
+   * passerelle (en ligne), push Mobile Money BisoPay ou instructions (moyen manuel).
    */
   @Post('/pay')
   @RequirePermissions('manage_subscription')
   @ApiOperation({ summary: "Payer l'échéance due avec un moyen de paiement" })
-  pay(@Request() req: any, @Body() dto: { method_code?: string }) {
+  pay(
+    @Request() req: any,
+    @Body()
+    dto: {
+      method_code?: string;
+      channel?: string;
+      country?: string;
+      msisdn?: string;
+      return_context?: 'onboarding' | 'abonnement' | 'suspended';
+    },
+  ) {
     return this.service.initiatePaymentForCurrent(this.tenantOf(req), {
       methodCode: dto?.method_code,
+      channel: dto?.channel,
+      country: dto?.country,
+      msisdn: dto?.msisdn,
+      returnContext: dto?.return_context,
       customer: { email: req.user?.email ?? null },
     });
   }
@@ -138,12 +169,27 @@ export class SubscriptionsController {
   @Post('/ai-credits/purchase')
   @RequirePermissions('manage_subscription')
   @ApiOperation({ summary: 'Acheter un pack de crédits IA' })
-  purchaseAiCredits(@Request() req: any, @Body() dto: { pack_id?: number; method_code?: string }) {
+  purchaseAiCredits(
+    @Request() req: any,
+    @Body()
+    dto: {
+      pack_id?: number;
+      method_code?: string;
+      channel?: string;
+      country?: string;
+      msisdn?: string;
+      return_context?: 'onboarding' | 'abonnement' | 'suspended';
+    },
+  ) {
     const packId = Number(dto?.pack_id);
     if (!Number.isInteger(packId) || packId < 1) throw new BadRequestException('Pack invalide.');
     return this.service.purchaseAiCredits(this.tenantOf(req), {
       packId,
       methodCode: dto?.method_code,
+      channel: dto?.channel,
+      country: dto?.country,
+      msisdn: dto?.msisdn,
+      returnContext: dto?.return_context,
       customer: { email: req.user?.email ?? null },
     });
   }

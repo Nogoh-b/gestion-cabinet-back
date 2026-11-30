@@ -15,7 +15,7 @@ import { PaymentProviderRegistry } from 'src/modules/subscriptions/payment/payme
 import { PlatformRoute, PlatformRoles } from '../auth/platform-route.decorator';
 import { PlatformAudit } from '../audit/platform-audit.decorator';
 import { PlatformAuditContext } from '../audit/platform-audit.context';
-import { PaymentMethodDto } from './dto/platform-payment.dto';
+import { PaymentMethodDto, SetPaymentMethodModeDto } from './dto/platform-payment.dto';
 
 const METHOD = { targetType: 'payment_method' };
 
@@ -78,6 +78,22 @@ export class PlatformPaymentMethodsController {
   @PlatformAudit({ action: 'payment_method.deactivate', ...METHOD })
   deactivate(@Param('id', ParseIntPipe) id: number) {
     return this.methods.setActive(id, false);
+  }
+
+  @Post(':id/mode')
+  @HttpCode(HttpStatus.OK)
+  @PlatformRoles('finance')
+  @PlatformAudit({ action: 'payment_method.mode', ...METHOD })
+  @ApiOperation({ summary: 'Basculer une passerelle entre Sandbox (test) et Production (live)' })
+  async setMode(@Param('id', ParseIntPipe) id: number, @Body() dto: SetPaymentMethodModeDto) {
+    const { before, after } = await this.methods.setMode(id, dto.mode);
+    PlatformAuditContext.set({
+      targetId: id,
+      before,
+      after,
+      summary: `Moyen ${after.label} → ${dto.mode === 'live' ? 'Production (live)' : 'Test (sandbox)'}`,
+    });
+    return after;
   }
 
   @Post(':id/test')

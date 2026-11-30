@@ -85,7 +85,7 @@ import {
   type RecommendedAction,
 } from './recommended-actions';
 import type { ResponseMode } from './response-mode';
-import { detectSkillRequest, skillForReferencedRecord, suggestSkills, type SkillDetection } from './skills/skill-suggestions';
+import { detectSkillRequest, pinnedSkillFits, skillForReferencedRecord, suggestSkills, type SkillDetection } from './skills/skill-suggestions';
 import { withTemplateSkills } from './skills/template-routing';
 import type { AiSkillCatalogItem, AiSkillTargetType, EditableDocument } from './skills/ai-skill.types';
 import type { SkillCandidate } from './intent-detection.service';
@@ -110,7 +110,7 @@ import {
   renderUserProfileBlock,
 } from './user-profile';
 import type { AiSkillContext, AiSkillOutcome } from './skills/ai-skill.types';
-import { canonicalTargetType, findTarget, recordCitedEarlier, type SkillTarget, wantsWholeCabinet } from './skills/skill-helpers';
+import { canonicalTargetType, findTarget, findTargets, recordCitedEarlier, type SkillTarget, wantsWholeCabinet } from './skills/skill-helpers';
 import { GenericWriteService } from './generic-write.service';
 import { IntentDetectionService } from './intent-detection.service';
 import {
@@ -131,7 +131,24 @@ import { applyDossierNumberChoice } from '../../modules/dossiers/dossier-number-
 import { BaseWriteHandler } from './write/base-write-handler';
 import { outerJoinRetry } from './outer-join-fallback';
 import { extractPdfText } from './pdf-text';
-import { injectTenantFilter } from './tenant-injection';
+import { asksInformationToo, runAgent, buildAgentAnswerRules, renderStepResults, type AgentActionRequest, type AgentBusinessAction, type AgentMessage, type AgentStep } from './agent/agent-loop';
+import { referenceByIdQuery, resolveReferenceQuery, type AgentQuery } from './agent/agent-queries';
+import { isAiLifecycleTable } from '../../config/ai-database/ai-lifecycle-tables.config';
+import { readMemory, renderWorkingContext, turnSubjects, updateMemory, type ResolvedReference, type TurnSubject } from './agent/agent-memory';
+import { referenceJsonModeUnsupported } from '../../modules/platform/reference-data/reference-ai-reply';
+import {
+  aiSqlMaxExecutionMs,
+  applyStatementTimeout,
+  isStatementTimeoutError,
+  sqlEngineFromVersion,
+  type SqlEngine,
+} from './sql-time-limit';
+import {
+  ForeignSchemaError,
+  injectTenantFilter,
+  normalizeQualifiedTables,
+  stripSqlComments,
+} from './tenant-injection';
 import { buildAiScopedTables } from './ai-scoped-tables';
 import {
   NumericEnumColumns,
@@ -159,6 +176,7 @@ import { PrepareFormDto } from './dto/prepare-form.dto';
 import { buildFormPrompt, normalizeFormDraft, parseFormFields } from './form-preparation';
 import { formatPageContext } from './page-context';
 import { buildCurrentDateLine, withCurrentDate } from './current-date';
+import type { CitedReference } from './cited-records';
 import {
   DisplayedRecord,
   extractDisplayedRecords,
@@ -234,6 +252,7 @@ import {
 import {
   answerSources,
   extractRecordReference,
+  isDecisiveKnowledgeRoute,
   isKnowledgeQuestion,
   isUnlikelyDatabaseQuestion,
   type SourceSignals,
@@ -485,6 +504,14 @@ interface MultiResourceDraft {
   abort: () => void;
 }
 
+/** Table visée par une action métier → type de fiche que l'agent désigne par son numéro ou son nom. */
+const AGENT_ACTION_TARGETS: Record<string, AgentBusinessAction['target']> = {
+  dossiers: 'dossier',
+  factures: 'facture',
+  customer: 'client',
+  audiences: 'audience',
+};
+
 /**
  * Mise en forme des réponses rédigées : le chat rend ce Markdown léger
  * (titres, listes, gras). Une réponse plus courte est aussi plus rapide.
@@ -515,6 +542,62 @@ const KEYWORD_STOPWORDS = new Set([
 function squashRepeatedLetters(word: string): string {
   return word.replace(/(.)\1+/g, '$1');
 }
+
+
+/**
+ * Requête de lecture restée invalide après les corrections : marqueur
+ * distinct de `SELECT NULL AS message WHERE 1=0` (« rien à chercher »), pour
+ * ne jamais présenter un échec comme une absence de données.
+ */
+export const FAILED_READ_SQL = 'SELECT NULL AS echec_requete WHERE 1=0';
+export function isFailedReadQuery(sql: string | null | undefined): boolean {
+  return /^\s*select\s+null\s+as\s+echec_requete\s+where\s+1\s*=\s*0\b/i.test(sql ?? '');
+}
+const FAILED_READ_NOTICE =
+  "Je n'ai pas réussi à consulter vos données pour cette question : la recherche a échoué, ce qui ne veut pas dire qu'il n'y a rien.";
+const FAILED_READ_REASON =
+  "La consultation des donnees a echoue (requete invalide apres corrections). Ce n'est PAS une absence de donnees : ne dis jamais qu'aucun element n'existe ; propose de reformuler ou de preciser.";
+
+/**
+ * Lignes lisibles par le modèle : une date du pilote (minuit heure locale)
+ * devient « AAAA-MM-JJ », jamais un instant UTC décalé d'un jour.
+ */
+function plainRows(rows: any[]): Array<Record<string, unknown>> {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (rows ?? []).map((row) =>
+    Object.fromEntries(
+      Object.entries(row ?? {}).map(([key, value]) => {
+        if (!(value instanceof Date)) return [key, value];
+        const day = `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+        const time = value.getHours() || value.getMinutes() ? ` ${pad(value.getHours())}:${pad(value.getMinutes())}` : '';
+        return [key, `${day}${time}`];
+      }),
+    ),
+  );
+}
+
+/** Le plan modifie directement une table à cycle de vie (hors action métier). */
+function planTouchesLifecycleTables(plan: WritePlan): boolean {
+  return (plan?.operations ?? []).some((operation) => operation.operation !== 'ACTION' && isAiLifecycleTable(operation.entity));
+}
+
+/** Titres des sous-questions qui n'ont pas pu être consultées. */
+function notConsultedTitles(
+  subQuestions: Array<{ title: string }>,
+  results: ReadonlyArray<unknown>,
+): string[] {
+  return subQuestions.filter((_, index) => !results[index]).map((sub) => sub.title);
+}
+
+/** Mention ajoutée à la réponse quand une partie de la demande n'a pas pu être consultée. */
+function notConsultedNote(titles: string[]): string {
+  if (!titles.length) return '';
+  return `\n\n> ⚠️ Je n'ai pas pu consulter : ${titles.join(', ')}. La recherche a échoué pour ${titles.length > 1 ? 'ces points' : 'ce point'} ; ce n'est pas une absence de données.`;
+}
+
+/** Requête IA interrompue par la durée maximale (AI_SQL_MAX_EXECUTION_MS). */
+export const AI_SQL_TIMEOUT_MESSAGE =
+  'La recherche dans les données a pris trop de temps et a été interrompue.';
 
 @Injectable()
 export class AiDatabaseService implements OnModuleInit {
@@ -1064,12 +1147,12 @@ export class AiDatabaseService implements OnModuleInit {
     ${schema}
 
     RÈGLES ABSOLUES :
-    1. IGNORE toujours les colonnes "deleted_at", "deleted_by", "deleted_date"
+    1. IGNORE toujours les colonnes "deleted_at", "deleted_by", "deleted_date" (les éléments supprimés sont exclus automatiquement)
     2. Ajoute systématiquement LIMIT ${this.MAX_RESULTS}
     3. Utilise des alias courts
     4. Ne génère JAMAIS de DELETE, UPDATE, INSERT
     5. TOUTES les valeurs doivent être en dur (pas de placeholders :id, ?, etc.)
-    6. ENUM à codes numériques (enum('0','1',…)) : compare avec la valeur quotée (d.status = '8', CASE d.status WHEN '0' THEN …), jamais un entier nu
+    6. ENUM à codes numériques (enum('0','1',…)) : compare avec la valeur quotée (f.status = '5', CASE f.status WHEN '0' THEN …), jamais un entier nu
 
     🎯 FORMAT DE RÉPONSE OBLIGATOIRE :
     Tu DOIS répondre UNIQUEMENT avec un bloc de code SQL comme ceci :
@@ -1455,7 +1538,7 @@ export class AiDatabaseService implements OnModuleInit {
 Le SCHEMA UTILE de la base est fourni a la fin de ce message.
 
 REGLES ABSOLUES :
-1. Ignore toujours les colonnes deleted_at, deleted_by, deleted_date
+1. Ignore toujours les colonnes deleted_at, deleted_by, deleted_date (les éléments supprimés sont exclus automatiquement)
 2. Ajoute systematiquement LIMIT ${this.MAX_RESULTS}
 3. Utilise des alias courts
 4. Ne genere JAMAIS de DELETE, UPDATE, INSERT, DROP, ALTER, CREATE, TRUNCATE
@@ -1514,7 +1597,7 @@ ${rules}`;
       .replace(/\s+/g, ' ')
       .toLowerCase();
 
-    return /^select\s+null\s+as\s+message\s+where\s+1\s*=\s*0(?:\s+limit\s+\d+)?$/.test(
+    return /^select\s+null\s+as\s+(?:message|echec_requete)\s+where\s+1\s*=\s*0(?:\s+limit\s+\d+)?$/.test(
       cleaned,
     );
   }
@@ -3053,7 +3136,9 @@ Contraintes obligatoires :
 
       if (this.isSyntheticEmptyQuery(validatedQuery)) {
         // Pas de requête possible sur une question de droit : réponse de connaissance.
-        const knowledge = await this.answerFromKnowledge(dto.question);
+        const queryFailed = isFailedReadQuery(validatedQuery);
+        // Échec technique : « aucune donnée du cabinet ne correspond » serait faux.
+        const knowledge = queryFailed ? null : await this.answerFromKnowledge(dto.question);
         if (knowledge) {
           await this.conversationManager.addAssistantMessage(
             conversationId,
@@ -3097,9 +3182,9 @@ Contraintes obligatoires :
             historyOverride,
             referenced: requestContext.referenced,
           },
-          "La question n'a pas permis de construire une requete SQL fiable.",
+          queryFailed ? FAILED_READ_REASON : "La question n'a pas permis de construire une requete SQL fiable.",
         );
-        const analysis = `${clarificationContext.question}\n\nChoisissez une option pour orienter la recherche.`;
+        const analysis = `${queryFailed ? `${FAILED_READ_NOTICE}\n\n` : ''}${clarificationContext.question}\n\nChoisissez une option pour orienter la recherche.`;
         await this.conversationManager.addAssistantMessage(
           conversationId,
           analysis,
@@ -3128,6 +3213,12 @@ Contraintes obligatoires :
         };
       }
 
+      // Le correcteur a pu réintroduire une jointure protégée (ex. `user`) :
+      // elle est retirée plutôt que de refuser toute la demande.
+      validatedQuery = await this.aiPermissionService.pruneUnreadableJoins(
+        user as AiUserContext,
+        validatedQuery,
+      );
       await this.aiPermissionService.assertCanReadSql(
         user as AiUserContext,
         validatedQuery,
@@ -5996,10 +6087,22 @@ ${blocks.join('\n\n')}
           )
         : enrichedQuestion;
 
-      // Compétence choisie avec « # » : pas de détection d'intention.
+      // Compétence choisie avec « # » (ou gardée en attente d'une précision) :
+      // pas de détection d'intention, sauf si la demande n'a visiblement rien
+      // à voir avec elle (« quels sont les employés du cabinet ? ») : elle est
+      // mise de côté et la demande suit le circuit habituel.
       if (dto.skill && this.skills) {
-        await this.handleSkillStream(dto, user, userId, requestContext, historyOverride, sendEvent, startTime);
-        return;
+        const released = await this.releasedPinnedSkill(dto, requestContext, historyOverride, user);
+        if (!released) {
+          await this.handleSkillStream(dto, user, userId, requestContext, historyOverride, sendEvent, startTime);
+          return;
+        }
+        this.logger.log(`[SKILL] ${released.code} mise de côté : demande sans rapport`);
+        sendEvent('status', {
+          step: 'understand',
+          message: `↩️ « ${released.label} » mise de côté : la demande porte sur autre chose`,
+        });
+        dto = { ...dto, skill: undefined, skillParams: undefined } as AskQuestionDto;
       }
       if (intentMode === 'auto' && this.skills && !dto.textGenerationOnly) {
         const pending = await this.pendingSkillFor(dto, requestContext.referenced, historyOverride, user);
@@ -6087,7 +6190,9 @@ ${blocks.join('\n\n')}
       if (skillCatalog.length) {
         const detection = detectSkillRequest(dto.question, skillCatalog);
         skillDetection = detection;
-        if (detection.decisive && detection.code) {
+        // Mode agent : les mots-clés sont des indices, le classifieur et l'agent
+        // choisissent la compétence d'après le but de la demande.
+        if (detection.decisive && detection.code && !this.agentEnabled()) {
           await this.handleSkillStream(
             { ...dto, skill: detection.code } as AskQuestionDto,
             user,
@@ -6103,6 +6208,11 @@ ${blocks.join('\n\n')}
         // Demande sur un modèle sans forme nette : les compétences de modèle sont
         // proposées au classifieur (jamais une lecture brute des tables).
         skillCandidates = withTemplateSkills(dto.question, detection.candidates, skillCatalog);
+        if (this.agentEnabled()) {
+          skillCandidates = [...skillCandidates, ...skillCatalog].filter(
+            (item, index, all) => all.findIndex((other) => other.code === item.code) === index,
+          );
+        }
       }
       if (
         intentMode === 'auto' &&
@@ -6385,6 +6495,47 @@ ${blocks.join('\n\n')}
         dto.question,
         enrichedQuestion,
       );
+      // Mode agent : quand les règles locales ne tranchent pas, l'agent décide
+      // lui-même (lecture, compétence, action à confirmer, précision). Le
+      // classifieur (≈ 3 000 jetons avec le catalogue des compétences), dont
+      // presque tous les verdicts menaient de toute façon à l'agent, n'est
+      // appelé que si l'agent ne prend pas la demande.
+      let agentDeclined = false;
+      if (
+        this.agentEnabled() &&
+        intentMode === 'auto' &&
+        !files.length &&
+        !hasReadableDocument &&
+        !forceWriteDespiteReadMode &&
+        !writeWithDocument &&
+        this.agentDecidesFirst(intentText, sourceSignals, skillDetection)
+      ) {
+        if (!dto.conversationId) {
+          dto.conversationId = (
+            await this.conversationManager.createConversation(userId, this.generateConversationTitle(dto.question))
+          ).id;
+        }
+        tLog('agent en premier (sans classifieur)');
+        const handled = await this.answerWithAgentStream({
+          dto,
+          user,
+          conversationId: dto.conversationId,
+          enrichedQuestion,
+          history: historyForIntent,
+          referenced: requestContext.referenced,
+          schema,
+          relevantTables,
+          fileInfo,
+          startTime,
+          sendEvent,
+          emit,
+          skillHandoff: { userId, requestContext, historyOverride, catalog: skillCatalog },
+          allowWrite: true,
+          announce: true,
+        });
+        if (handled) return;
+        agentDeclined = true;
+      }
       if (intentMode === 'read' && !forceWriteDespiteReadMode) {
         intentResult = { type: 'READ', requiresConfirmation: false };
       } else if (intentMode === 'chat') {
@@ -6403,6 +6554,8 @@ ${blocks.join('\n\n')}
           intentMode === 'auto' &&
           !forceWriteDespiteReadMode &&
           !writeWithDocument &&
+          // L'agent choisit ses outils : pas de SQL à anticiper.
+          !this.agentEnabled() &&
           this.intentDetectionService.classifyLocal(intentText) === null &&
           // Question sans lien avec le cabinet : pas de SQL à anticiper.
           !(sourceSignals && isUnlikelyDatabaseQuestion(sourceSignals))
@@ -6460,6 +6613,17 @@ ${blocks.join('\n\n')}
             signals: sourceSignals,
             allowModeChoice: intentMode === 'auto' && !forceWrite,
             skillCandidates: skillCandidates.map(({ code, label, description }): SkillCandidate => ({ code, label, description })),
+            maxSkillCandidates: this.agentEnabled() ? 60 : 3,
+            preferSkills: this.agentEnabled(),
+            // Mode agent : une compétence nettement désignée (« calcule le délai
+            // d'appel… ») n'est plus lancée d'office ; le classifieur la confirme
+            // au lieu des règles locales de conversation ou de connaissance.
+            ...(this.agentEnabled() &&
+              intentMode === 'auto' &&
+              skillDetection?.decisive &&
+              skillDetection.code && { keywordSkill: skillDetection.code }),
+            // Mode agent : l'agent précise la demande d'écriture avant de la faire planifier.
+            ...(this.agentEnabled() && intentMode === 'auto' && !files.length && { planWrites: false }),
             allowComposite: composable && !forceWrite,
           },
         );
@@ -6472,6 +6636,51 @@ ${blocks.join('\n\n')}
         void multiDraft?.then((draft) => draft?.abort());
         sqlDraft = null;
         multiDraft = null;
+      }
+      // Mode agent : un conseil ou une demande incertaine passe d'abord par
+      // l'agent, qui peut lire les données, lancer une compétence ou demander
+      // une précision. Sans outil appelé, le circuit habituel reprend.
+      const agentWrite = intentResult.type === 'WRITE' && !intentResult.writePlan && !files.length;
+      if (
+        this.agentEnabled() &&
+        intentMode === 'auto' &&
+        (intentResult.type === 'ADVICE' || intentResult.type === 'UNCERTAIN' || agentWrite)
+      ) {
+        if (!dto.conversationId) {
+          dto.conversationId = (
+            await this.conversationManager.createConversation(userId, this.generateConversationTitle(dto.question))
+          ).id;
+        }
+        // L'agent a déjà décliné la demande (aucun outil) : pas de second essai.
+        const handled = !agentDeclined && await this.answerWithAgentStream({
+          dto,
+          user,
+          conversationId: dto.conversationId,
+          enrichedQuestion,
+          history: historyForIntent,
+          referenced: requestContext.referenced,
+          schema,
+          relevantTables,
+          fileInfo,
+          startTime,
+          sendEvent,
+          emit,
+          skillHandoff: { userId, requestContext, historyOverride, catalog: skillCatalog },
+          allowWrite: true,
+          announce: true,
+        });
+        if (handled) return;
+        if (agentWrite) {
+          // L'agent n'a appelé aucun outil : plan d'écriture habituel, sur la demande telle quelle.
+          intentResult = await this.intentDetectionService.detectIntent(enrichedQuestion, this.getRequestModel('fast', this.CLASSIFIER_MAX_TOKENS), schema, {
+            forceWrite: true,
+            history: historyForIntent,
+            plannerLlm: this.getRequestModel('quality', this.WRITE_PLAN_MAX_TOKENS),
+            onLlmCall: this.trackExternalLlmCall,
+            classifierModelName: this.getRequestModelName('fast'),
+            plannerModelName: this.getRequestModelName('quality'),
+          });
+        }
       }
       // Le classifieur hésite : le chat propose les modes et attend le choix.
       // Rien n'est enregistré : la question repart avec le mode choisi.
@@ -6713,6 +6922,8 @@ ${blocks.join('\n\n')}
           plan.humanReadable = `${plan.humanReadable}\n\n${notice}`;
           intentResult.requiresConfirmation = true;
         }
+        // Mode agent : aucune écriture sans la carte de confirmation.
+        if (this.agentEnabled()) intentResult.requiresConfirmation = true;
 
         if (intentResult.requiresConfirmation) {
           sendEvent('confirmation', {
@@ -6777,6 +6988,28 @@ ${blocks.join('\n\n')}
         relevantTables,
       );
 
+      // ── Agent à outils métier (AI_AGENT_MODE=on) ────────────────────────────
+      if (this.agentEnabled() && !agentDeclined) {
+        const handled = await this.answerWithAgentStream({
+          dto,
+          user,
+          conversationId,
+          enrichedQuestion,
+          history: historyForIntent,
+          referenced: requestContext.referenced,
+          schema,
+          relevantTables,
+          fileInfo,
+          startTime,
+          sendEvent,
+          emit,
+          skillHandoff: { userId, requestContext, historyOverride, catalog: skillCatalog },
+          // Mode « lecture » choisi par l'utilisateur : l'agent ne prépare aucune écriture.
+          allowWrite: intentMode !== 'read',
+        });
+        if (handled) return;
+      }
+
       // ── Question multi-ressources → décomposition en sous-requêtes ──────────
       const subQuestions = this.decomposeReadQuestion(
         dto.question,
@@ -6830,10 +7063,11 @@ ${blocks.join('\n\n')}
       );
       if (this.isSyntheticEmptyQuery(validatedQuery)) {
         // Pas de requête possible sur une question de droit : réponse de connaissance.
-        const knowledge = await this.answerFromKnowledgeStream(
-          dto.question,
-          sendEvent,
-        );
+        const queryFailed = isFailedReadQuery(validatedQuery);
+        // Échec technique : « aucune donnée du cabinet ne correspond » serait faux.
+        const knowledge = queryFailed
+          ? null
+          : await this.answerFromKnowledgeStream(dto.question, sendEvent);
         if (knowledge) {
           await this.conversationManager.addAssistantMessage(
             conversationId,
@@ -6872,9 +7106,9 @@ ${blocks.join('\n\n')}
             historyOverride,
             referenced: requestContext.referenced,
           },
-          "La question n'a pas permis de construire une requete SQL fiable.",
+          queryFailed ? FAILED_READ_REASON : "La question n'a pas permis de construire une requete SQL fiable.",
         );
-        const analysis = `${clarificationContext.question}\n\nChoisissez une option pour orienter la recherche.`;
+        const analysis = `${queryFailed ? `${FAILED_READ_NOTICE}\n\n` : ''}${clarificationContext.question}\n\nChoisissez une option pour orienter la recherche.`;
         await this.conversationManager.addAssistantMessage(
           conversationId,
           analysis,
@@ -6903,6 +7137,12 @@ ${blocks.join('\n\n')}
         });
         return;
       }
+      // Le correcteur a pu réintroduire une jointure protégée (ex. `user`) :
+      // elle est retirée plutôt que de refuser toute la demande.
+      validatedQuery = await this.aiPermissionService.pruneUnreadableJoins(
+        user as AiUserContext,
+        validatedQuery,
+      );
       await this.aiPermissionService.assertCanReadSql(
         user as AiUserContext,
         validatedQuery,
@@ -6953,6 +7193,10 @@ ${blocks.join('\n\n')}
             dto.question,
             requestContext.referenced,
           );
+          if (this.agentEnabled()) {
+            await this.presentWriteConfirmation(reroutedPlan, { dto, conversationId, startTime, sendEvent });
+            return;
+          }
           await emit('status', {
             step: 'execute',
             message: `⚙️ Exécution de ${reroutedPlan.operations.length} opération(s)...`,
@@ -7055,6 +7299,531 @@ ${blocks.join('\n\n')}
   }
 
   /**
+   * Lecture par l'agent à outils (voir agent/agent-loop.ts) : le modèle
+   * choisit des outils métier testés, en lit les résultats, puis la réponse
+   * est rédigée en streaming à partir de ces seuls résultats. Renvoie false
+   * quand le modèle n'a appelé aucun outil : le circuit SQL habituel reprend.
+   */
+  private async answerWithAgentStream(input: {
+    dto: AskQuestionDto;
+    user: AiUserContext | string;
+    conversationId: string;
+    enrichedQuestion: string;
+    history?: string;
+    referenced: ReferencedEntityContext[];
+    schema: string;
+    relevantTables: string[];
+    fileInfo: any;
+    startTime: number;
+    sendEvent: (event: string, data: any) => void;
+    emit: (event: string, data: any) => unknown;
+    /** Compétences que l'agent peut lancer, et de quoi leur passer la main. */
+    skillHandoff?: {
+      userId: string;
+      requestContext: RequestContext;
+      historyOverride: VisibleHistoryMessage[];
+      catalog: AiSkillCatalogItem[];
+    };
+    /** L'agent peut préparer une écriture (toujours présentée à confirmer). */
+    allowWrite?: boolean;
+    /**
+     * Aucune intention n'a encore été annoncée au chat (l'agent décide
+     * seul) : celle de sa réponse l'est avant le premier mot.
+     */
+    announce?: boolean;
+  }): Promise<boolean> {
+    const { dto, user, conversationId, sendEvent } = input;
+    const aiUser = user as AiUserContext;
+    const tenantId = hasActiveTenant() ? getCurrentTenantId() : 0;
+    const includeConfidential = !(
+      await this.aiPermissionService.missingPermissions(aiUser, ['view_dossier_confidential'])
+    ).length;
+    const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Africa/Douala' });
+
+    // Mémoire de travail : @mentions et fiche ouverte traduites en numéros
+    // métier, sujet en cours et dernière liste du tour précédent.
+    const references = await this.resolveAgentReferences(aiUser, input.referenced, tenantId, includeConfidential);
+    const previousMemory = dto.conversationId
+      ? readMemory((await this.conversationManager.getLastAssistantMetadata(conversationId))?.agentMemory)
+      : undefined;
+    const workingContext = renderWorkingContext(references, previousMemory);
+    // Le bloc « ENTITÉS RÉFÉRENCÉES (id=…) » donne des identifiants techniques
+    // que les outils n'acceptent pas : remplacé par le contexte de travail.
+    const extraContext = input.enrichedQuestion
+      .replace(/\n\n--- ENTITÉS RÉFÉRENCÉES PAR L'UTILISATEUR \(via @\) ---\n[\s\S]*?\n---/, '')
+      .slice(dto.question.length)
+      .trim();
+
+    const outcome = await runAgent(
+      {
+        question: dto.question,
+        context: [workingContext, extraContext].filter(Boolean).join('\n\n') || undefined,
+        history: input.history,
+        today,
+        skills: (input.skillHandoff?.catalog ?? []).map(({ code, label, description, targets }) => ({ code, label, description, targets })),
+        allowWrite: !!input.allowWrite,
+        actions: input.allowWrite ? this.directAgentActions() : [],
+      },
+      {
+        // Étapes du chat : « Consultation des données » (détail : les outils),
+        // puis « Rédaction de la réponse ».
+        status: (message) => {
+          const answering = message.startsWith('✍️');
+          const detail = message.replace(/^\S+\s+/, '').replace(/…$/, '').replace(/ · \S+\s+/g, ' · ');
+          void input.emit('status', { step: answering ? 'answer' : 'fetch', message, ...(!answering && { detail }) });
+        },
+        decide: (messages) => this.invokeAgentModel(messages),
+        answer: ({ question, steps, history }) => {
+          if (input.announce) this.announceAgentAnswer(steps, sendEvent);
+          return this.streamAgentAnswer(question, steps, history, sendEvent);
+        },
+        tools: {
+          tenantId,
+          includeConfidential,
+          runQuery: async (query: AgentQuery) => {
+            await this.aiPermissionService.assertCanReadTables(aiUser, query.tables);
+            const rows = await this.runAiRead(query.sql, query.params);
+            return plainRows(await this.aiPermissionService.redactRows(aiUser, query.sql, rows));
+          },
+          freeQuery: async (question: string) => {
+            const part = await this.runSubQuestion(
+              { question, title: question },
+              input.schema,
+              input.relevantTables,
+              user,
+            );
+            return part
+              ? { lignes: plainRows(part.data) }
+              : { lignes: [], note: "la requête n'a pas pu être construite ou exécutée : donnée non consultée" };
+          },
+          help: async (question: string) =>
+            renderHelpDocsFallback(matchHelpDocs(question, { limit: 2 }).map((match) => match.doc)).slice(0, 6000),
+          legal: async (question: string) => (await this.legalKnowledgeContext(question)).slice(0, 6000),
+        },
+      },
+    );
+    // Fiches lues pendant ce tour : citées par la réponse (actions
+    // recommandées, compétence suivante d'un enchaînement, demandes de suivi).
+    const cited = outcome.clarification || outcome.fallback
+      ? []
+      : await this.citeAgentRecords(aiUser, turnSubjects(references, outcome.steps), tenantId, includeConfidential);
+    // Enchaînement « question + action » : la réponse aux lectures est
+    // affichée d'abord, puis la compétence ou la carte à confirmer.
+    const answerFirst = (flag?: boolean) => outcome.steps.length > 0 && (!!flag || asksInformationToo(dto.question));
+    const writePreface = async (): Promise<string> => {
+      void input.emit('status', { step: 'answer', message: '✍️ Rédaction de la réponse…' });
+      const text = await this.streamAgentAnswer(
+        `${dto.question}\n(Réponds seulement à la partie « information » de la demande. L'action demandée est préparée juste après sur la fiche trouvée : ne la rédige pas.)`,
+        outcome.steps,
+        input.history ?? '',
+        sendEvent,
+      );
+      sendEvent('token', { text: ANSWER_PART_SEPARATOR });
+      return text.trim();
+    };
+
+    if (outcome.handoff && input.skillHandoff && this.skills?.has(outcome.handoff.code)) {
+      const { code, cible } = outcome.handoff;
+      const target = cible ? await this.resolveAgentTarget(aiUser, cible, tenantId, includeConfidential) : null;
+      this.logger.log(`[AGENT] compétence ${code}${cible ? ` sur ${cible.type} ${cible.reference}${target ? '' : ' (non résolue)'}` : ''}`);
+      const { requestContext, historyOverride, userId } = input.skillHandoff;
+      const preface = answerFirst(outcome.handoff.answerFirst) ? await writePreface() : '';
+      await this.handleSkillStream(
+        { ...dto, conversationId, skill: code } as AskQuestionDto,
+        user,
+        userId,
+        { ...requestContext, referenced: target ? [target, ...requestContext.referenced] : requestContext.referenced },
+        // La compétence relit la réponse qui précède (faits, montants, numéros) et ses fiches.
+        preface
+          ? [...historyOverride, { role: 'assistant', content: preface, ...(cited.length && { refs: cited.map(({ entity, type, id, label }) => ({ entity, type, id, label })) }) }]
+          : historyOverride,
+        sendEvent,
+        input.startTime,
+        { origin: 'auto', reason: `choisie par l'assistant${cible ? ` pour ${cible.type} ${cible.reference}` : ''}`, ...(preface && { preface }) },
+      );
+      return true;
+    }
+    if (outcome.action && input.allowWrite) {
+      // Action métier sur des fiches nommées : plan construit ici, sans
+      // second appel au modèle, et toujours présenté à confirmer.
+      this.logger.log(`[AGENT] action ${outcome.action.name} sur ${outcome.action.targets.join(', ')}`);
+      const preface = answerFirst(outcome.action.answerFirst) ? await writePreface() : '';
+      const built = await this.buildAgentActionPlan(aiUser, outcome.action, tenantId, includeConfidential);
+      await this.conversationManager.addUserMessage(conversationId, dto.question, input.referenced);
+      const agentMemory = updateMemory(previousMemory, references, outcome.steps);
+      if (!built.plan) {
+        const text = built.note ?? "Je n'ai pas pu préparer cette action. Précisez les fiches visées (numéros) et je la prépare.";
+        if (input.announce) sendEvent('intent', { type: 'WRITE', origin: 'agent' });
+        sendEvent('token', { text });
+        const analysis = preface ? `${preface}${ANSWER_PART_SEPARATOR}${text}` : text;
+        await this.conversationManager.addAssistantMessage(conversationId, analysis, undefined, { agentMemory });
+        sendEvent('result', { success: true, question: dto.question, analysis, results: [], rowCount: 0, conversationId, executionTimeMs: Date.now() - input.startTime });
+        return true;
+      }
+      await this.aiPermissionService.assertCanWritePlan(aiUser, built.plan);
+      const intro = [preface, built.note].filter(Boolean).join('\n\n');
+      await this.presentWriteConfirmation(built.plan, {
+        dto,
+        conversationId,
+        startTime: input.startTime,
+        sendEvent,
+        metadata: { agentMemory },
+        ...(intro && { intro }),
+      });
+      return true;
+    }
+    if (outcome.write && input.allowWrite) {
+      // Plan sur la demande précisée par l'agent (numéros exacts) : jamais
+      // exécuté ici, toujours présenté à confirmer.
+      this.logger.log(`[AGENT] écriture à préparer : ${outcome.write.demande.slice(0, 160)}`);
+      const preface = answerFirst(outcome.write.answerFirst) ? await writePreface() : '';
+      void input.emit('status', { step: 'plan', message: "📝 Préparation de l'opération…" });
+      const planned = await this.intentDetectionService.detectIntent(
+        outcome.write.demande,
+        this.getRequestModel('fast', this.CLASSIFIER_MAX_TOKENS),
+        input.schema,
+        {
+          forceWrite: true,
+          history: input.history,
+          plannerLlm: this.getRequestModel('quality', this.WRITE_PLAN_MAX_TOKENS),
+          onLlmCall: this.trackExternalLlmCall,
+          classifierModelName: this.getRequestModelName('fast'),
+          plannerModelName: this.getRequestModelName('quality'),
+        },
+      );
+      await this.conversationManager.addUserMessage(conversationId, dto.question, input.referenced);
+      const plan = planned.type === 'WRITE' && planned.writePlan?.operations?.length ? planned.writePlan : null;
+      if (!plan) {
+        const text = `Je n'ai pas pu préparer cette opération (${planned.writePlanError ?? 'plan incomplet'}). Précisez-la (fiche visée, montant, date) et je la prépare.`;
+        sendEvent('token', { text });
+        const analysis = preface ? `${preface}${ANSWER_PART_SEPARATOR}${text}` : text;
+        await this.conversationManager.addAssistantMessage(conversationId, analysis, undefined, { agentMemory: updateMemory(previousMemory, references, outcome.steps) });
+        sendEvent('result', { success: true, question: dto.question, analysis, results: [], rowCount: 0, conversationId, executionTimeMs: Date.now() - input.startTime });
+        return true;
+      }
+      await this.aiPermissionService.assertCanWritePlan(aiUser, plan);
+      await this.presentWriteConfirmation(plan, {
+        dto,
+        conversationId,
+        startTime: input.startTime,
+        sendEvent,
+        metadata: { agentMemory: updateMemory(previousMemory, references, outcome.steps) },
+        ...(preface && { intro: preface }),
+      });
+      return true;
+    }
+    if (outcome.clarification) {
+      const { question, choix } = outcome.clarification;
+      const text = choix.length ? `${question}\n\n${choix.map((choice) => `- ${choice}`).join('\n')}` : question;
+      // Chaque choix relance la demande d'origine, précisée.
+      const base = dto.question.trim().replace(/[\s?.!]+$/, '');
+      const suggestions = choix.map((choice) => ({ label: choice, prompt: `${base} : ${choice}` }));
+      if (input.announce) sendEvent('intent', { type: 'READ', origin: 'agent', reason: 'précision demandée' });
+      sendEvent('token', { text });
+      if (suggestions.length) sendEvent('suggestions', { suggestions });
+      await this.conversationManager.addUserMessage(conversationId, dto.question, input.referenced);
+      await this.conversationManager.addAssistantMessage(conversationId, text, undefined, {
+        requiresClarification: true,
+        ...(suggestions.length && { suggestions }),
+        agentMemory: updateMemory(previousMemory, references, outcome.steps),
+      });
+      sendEvent('result', {
+        success: true,
+        question: dto.question,
+        analysis: text,
+        results: [],
+        rowCount: 0,
+        requiresClarification: true,
+        conversationId,
+        executionTimeMs: Date.now() - input.startTime,
+      });
+      return true;
+    }
+    if (outcome.fallback) {
+      this.logger.warn('[AGENT] aucun outil appelé → circuit habituel');
+      return false;
+    }
+    this.logger.log(
+      `[AGENT] ${outcome.rounds} tour(s), outils : ${outcome.steps.map((step) => step.name).join(', ')}`,
+    );
+
+    const agentMemory = updateMemory(previousMemory, references, outcome.steps);
+    const rowsOf = (step: AgentStep) => (Array.isArray((step.result as any)?.lignes) ? ((step.result as any).lignes as any[]) : []);
+    const results = outcome.steps.flatMap(rowsOf).slice(0, 50);
+    await this.conversationManager.addUserMessage(conversationId, dto.question, input.referenced);
+    await this.conversationManager.addAssistantMessage(conversationId, outcome.answer, undefined, {
+      sqlQuery: outcome.steps.map((step) => `-- outil ${step.name} ${JSON.stringify(step.args)}`).join('\n'),
+      results,
+      rowCount: results.length,
+      agentMemory,
+      ...(input.fileInfo && { fileInfo: input.fileInfo }),
+    });
+    sendEvent('result', {
+      success: true,
+      question: dto.question,
+      analysis: outcome.answer,
+      results,
+      rowCount: results.length,
+      conversationId,
+      executionTimeMs: Date.now() - input.startTime,
+      ...(input.fileInfo && { fileInfo: input.fileInfo }),
+    });
+    return true;
+  }
+
+  /** Carte de confirmation d'un plan d'écriture (rien n'est exécuté avant le clic de l'utilisateur). */
+  private async presentWriteConfirmation(
+    plan: WritePlan,
+    input: {
+      dto: AskQuestionDto;
+      conversationId: string;
+      startTime: number;
+      sendEvent: (event: string, data: any) => void;
+      metadata?: Record<string, unknown>;
+      /** Réponse affichée au-dessus de la carte (enchaînement « point puis tâche »). */
+      intro?: string;
+    },
+  ): Promise<void> {
+    const { dto, conversationId, sendEvent, intro } = input;
+    sendEvent('intent', { type: 'WRITE', plan, origin: 'agent' });
+    sendEvent('confirmation', { plan, conversationId, ...(intro && { intro }) });
+    const display = `${intro ? `${intro}${ANSWER_PART_SEPARATOR}` : ''}⚠️ **Confirmation requise**\n\n${this.formatPlanForDisplay(plan)}`;
+    await this.conversationManager.addAssistantMessage(conversationId, display, undefined, {
+      pendingWritePlan: plan,
+      requiresConfirmation: true,
+      ...(input.metadata ?? {}),
+    });
+    sendEvent('result', {
+      success: true,
+      question: dto.question,
+      analysis: display,
+      pendingWritePlan: plan,
+      requiresConfirmation: true,
+      conversationId,
+      executionTimeMs: Date.now() - input.startTime,
+    });
+  }
+
+  /**
+   * Fiches d'un tour de l'agent (numéros, noms) → enregistrements cités avec
+   * leur identifiant, comme une lecture SQL : la réponse les renvoie au chat
+   * (liens, actions recommandées, demande suivante). Une fiche ambiguë
+   * (homonymes) ou illisible n'est pas citée.
+   */
+  private async citeAgentRecords(
+    user: AiUserContext,
+    subjects: TurnSubject[],
+    tenantId: number,
+    includeConfidential: boolean,
+  ): Promise<CitedReference[]> {
+    if (!subjects.length) return [];
+    const found = await Promise.all(
+      subjects.map((subject) => this.resolveAgentTarget(user, subject, tenantId, includeConfidential)),
+    );
+    const tables: Record<string, string> = { dossier: 'dossiers', client: 'customer', facture: 'factures', audience: 'audiences' };
+    const cited: CitedReference[] = [];
+    for (const record of found) {
+      const id = record?.id;
+      if (!record || id === undefined || id === null) continue;
+      if (cited.some((item) => item.type === record.type && String(item.id) === String(id))) continue;
+      cited.push(toCitedReference({ entity: tables[record.type], id, label: record.label, summary: record.label ?? '' }));
+    }
+    this.conversationManager.citeRecords(cited);
+    return cited;
+  }
+
+  /** Actions métier que l'agent lance lui-même (`direct`), avec le type des fiches qu'elles visent. */
+  private directAgentActions(): AgentBusinessAction[] {
+    return (this.aiActions?.all() ?? []).flatMap(({ definition }) => {
+      const target = AGENT_ACTION_TARGETS[definition.entity];
+      if (!definition.direct || definition.skillOnly || !target) return [];
+      return [{
+        name: definition.name,
+        label: definition.label,
+        description: definition.description,
+        target,
+        params: definition.params.map(({ name, required, description }) => ({ name, required, description })),
+      }];
+    });
+  }
+
+  /**
+   * Action métier demandée par l'agent → plan d'opérations « ACTION », une
+   * par fiche visée, désignée par son identifiant. Une fiche introuvable ou
+   * ambiguë (homonymes) est écartée et signalée au-dessus de la carte.
+   */
+  private async buildAgentActionPlan(
+    user: AiUserContext,
+    request: AgentActionRequest,
+    tenantId: number,
+    includeConfidential: boolean,
+  ): Promise<{ plan?: WritePlan; note?: string }> {
+    const handler = this.aiActions?.get(request.name);
+    const type = handler && AGENT_ACTION_TARGETS[handler.definition.entity];
+    if (!handler || !type) return {};
+    const { definition } = handler;
+    const found = await Promise.all(
+      request.targets.map(async (reference) => ({
+        reference,
+        target: await this.resolveAgentTarget(user, { type, reference }, tenantId, includeConfidential),
+      })),
+    );
+    const missing = found.filter((item) => !item.target).map((item) => item.reference);
+    const note = missing.length ? `⚠️ Introuvable ou ambigu dans le cabinet, non inclus : ${missing.join(', ')}.` : undefined;
+    const operations: WriteOperation[] = [];
+    for (const { target } of found) {
+      if (!target || operations.some((op) => String(op.entityId) === String(target.id))) continue;
+      operations.push({
+        operation: 'ACTION',
+        action: definition.name,
+        entity: definition.entity,
+        entityId: target.id,
+        fields: { ...request.params },
+        humanReadable: `${definition.label} — ${target.label}`,
+      });
+    }
+    if (!operations.length) return { ...(note && { note }) };
+    const plan: WritePlan = {
+      transaction: true,
+      operations,
+      humanReadable: operations.map((op) => op.humanReadable).join('\n'),
+      confidence: 1,
+    };
+    return { plan, ...(note && { note }) };
+  }
+
+  /**
+   * Intention de la réponse rédigée par l'agent, annoncée au chat quand aucun
+   * classifieur ne l'a fait : connaissance ou aide quand seuls ces outils
+   * ont servi, lecture sinon.
+   */
+  private announceAgentAnswer(steps: AgentStep[], sendEvent: (event: string, data: any) => void): void {
+    const tools = new Set(steps.map((step) => step.name));
+    const only = (name: string) => tools.size === 1 && tools.has(name);
+    const type = only('base_juridique') ? 'KNOWLEDGE' : only('aide_application') ? 'HELP' : 'READ';
+    this.markMetric({ intent: type });
+    sendEvent('intent', { type, origin: 'agent' });
+  }
+
+  /** Cible d'une compétence nommée par l'agent (numéro ou nom) → fiche, si une seule correspond. */
+  private async resolveAgentTarget(
+    user: AiUserContext,
+    cible: { type: 'dossier' | 'client' | 'facture' | 'audience'; reference: string },
+    tenantId: number,
+    includeConfidential: boolean,
+  ): Promise<ReferencedEntityContext | null> {
+    try {
+      const query = resolveReferenceQuery(tenantId, cible.type, cible.reference, includeConfidential);
+      await this.aiPermissionService.assertCanReadTables(user, query.tables);
+      const rows = await this.runAiRead(query.sql, query.params);
+      // Un nom partagé par deux clients ne désigne personne : la compétence demandera.
+      const exact = rows.filter((row: any) => String(row.label).toLowerCase() === cible.reference.toLowerCase());
+      const row = exact.length === 1 ? exact[0] : rows.length === 1 ? rows[0] : null;
+      return row ? { type: cible.type, id: row.id, label: String(row.label), source: 'mention' } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** @mentions et fiche ouverte → numéro métier lisible par les outils de l'agent. */
+  private async resolveAgentReferences(
+    user: AiUserContext,
+    referenced: ReferencedEntityContext[],
+    tenantId: number,
+    includeConfidential: boolean,
+  ): Promise<ResolvedReference[]> {
+    const targets = findTargets(referenced, ['dossier', 'client', 'facture', 'audience', 'employee']).slice(0, 5);
+    const resolved = await Promise.all(
+      targets.map(async (target): Promise<ResolvedReference | null> => {
+        try {
+          // Un collaborateur mentionné (« @Nogoh Brice ») : « le », « lui » le désignent.
+          const type = (target.type === 'employee' ? 'collaborateur' : target.type) as ResolvedReference['type'];
+          const query = referenceByIdQuery(tenantId, type, target.id, includeConfidential);
+          await this.aiPermissionService.assertCanReadTables(user, query.tables);
+          const [row] = await this.runAiRead(query.sql, query.params);
+          if (!row?.reference) return null;
+          const origin = referenced.find((ref) => String(ref.data?.id ?? ref.id) === String(target.id));
+          const client = row.client ? String(row.client) : undefined;
+          const dossier = row.dossier ? String(row.dossier) : undefined;
+          return {
+            type,
+            source: origin?.source === 'page' ? 'page' : 'mention',
+            reference: String(row.reference),
+            ...(client && { client }),
+            ...(dossier && { dossier }),
+            details: [dossier && `dossier ${dossier}`, client && `client ${client}`, row.code && `code ${row.code}`, row.fonction && String(row.fonction)]
+              .filter(Boolean)
+              .join(', ') || undefined,
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    return resolved.filter((ref): ref is ResolvedReference => !!ref);
+  }
+
+  /** Décision de l'agent : réponse JSON (mode JSON du fournisseur quand il existe). */
+  private async invokeAgentModel(messages: AgentMessage[]): Promise<unknown> {
+    const maxTokens = 1500;
+    const { model, descriptor } = this.aiModelRouter.getModelWithDescriptor(
+      'quality',
+      maxTokens,
+      this.reasoningOverrideFor('quality'),
+      this.currentModelMode(),
+    );
+    this.recordLlmCall('quality', messages, descriptor);
+    this.logLlmCall('invoke', descriptor, maxTokens);
+    let response: any;
+    try {
+      response = await model.invoke(messages as any, { response_format: { type: 'json_object' } } as any);
+    } catch (error) {
+      if (!referenceJsonModeUnsupported(error)) throw error;
+      response = await model.invoke(messages as any);
+    }
+    const text = this.extractLlmText(response);
+    this.recordOutput(text);
+    return text;
+  }
+
+  /** Réponse finale de l'agent, en streaming, à partir des résultats des outils. */
+  private async streamAgentAnswer(
+    question: string,
+    steps: AgentStep[],
+    history: string,
+    sendEvent: (event: string, data: any) => void,
+  ): Promise<string> {
+    const system = this.withProfileText(
+      withCurrentDate(
+        `${this.projectConfig?.analysisSystemPrompt ?? 'Tu es un assistant métier de cabinet juridique.'}\n\n${buildAgentAnswerRules()}\n${ANSWER_FORMAT_RULES}`,
+      ),
+    );
+    const prompt = [
+      { role: 'system', content: system },
+      {
+        role: 'user',
+        content: `${history ? `ÉCHANGES PRÉCÉDENTS :\n${history}\n\n` : ''}QUESTION : ${question}\n\nRÉSULTATS DES OUTILS :\n${renderStepResults(steps)}`,
+      },
+    ];
+    let text = '';
+    try {
+      const stream = await this.streamModel('streaming', prompt, this.MAX_TOKENS, this.analysisReasoning());
+      for await (const chunk of stream) {
+        const piece = this.extractChunkText(chunk);
+        if (!piece) continue;
+        text += piece;
+        this.recordOutput(piece, true);
+        sendEvent('token', { text: piece });
+      }
+    } catch (error) {
+      this.logger.warn(`[AGENT] streaming échoué → appel simple : ${(error as Error).message}`);
+      text = this.extractLlmText(await this.invokeModel('streaming', prompt, this.MAX_TOKENS, this.analysisReasoning()));
+      sendEvent('token', { text });
+    }
+    return text;
+  }
+
+  /**
    * Traite une question multi-ressources (SSE) : exécute une sous-requête par
    * ressource, puis streame UNE analyse combinée. Renvoie aussi `resultSets`
    * (un tableau par ressource) + `results`/`sqlQuery` rétro-compatibles.
@@ -7102,14 +7871,33 @@ ${blocks.join('\n\n')}
     for (const part of subResults) {
       if (part) parts.push(part);
     }
+    // Sous-questions qui n'ont pas pu être consultées (requête impossible ou
+    // invalide) : elles sont signalées, jamais présentées comme « vides ».
+    const notConsulted = notConsultedTitles(subQuestions, subResults);
+
+    if (!parts.length) {
+      const msg = FAILED_READ_NOTICE;
+      await this.conversationManager.addAssistantMessage(conversationId, msg, undefined);
+      sendEvent('token', { text: msg });
+      sendEvent('result', {
+        success: true,
+        question: dto.question,
+        analysis: msg,
+        results: [],
+        rowCount: 0,
+        conversationId,
+        executionTimeMs: Date.now() - startTime,
+        ...(fileInfo && { fileInfo }),
+      });
+      return;
+    }
 
     // Aucune sous-requête exploitable, ou toutes vides → réponse « rien
     // trouvé » courte avec pistes, plutôt qu'une analyse rédigée sur du vide.
     if (parts.every((part) => part.rowCount === 0)) {
-      const knowledge = await this.answerFromKnowledgeStream(
-        dto.question,
-        sendEvent,
-      );
+      const knowledge = notConsulted.length
+        ? null
+        : await this.answerFromKnowledgeStream(dto.question, sendEvent);
       if (knowledge) {
         await this.conversationManager.addAssistantMessage(
           conversationId,
@@ -7128,10 +7916,12 @@ ${blocks.join('\n\n')}
         });
         return;
       }
-      const { message: msg, suggestions } = await this.buildNoResultsAnswer(
+      const noResults = await this.buildNoResultsAnswer(
         dto.question,
         relevantTables,
       );
+      const suggestions = noResults.suggestions;
+      const msg = noResults.message + notConsultedNote(notConsulted);
       await this.conversationManager.addAssistantMessage(
         conversationId,
         msg,
@@ -7160,12 +7950,17 @@ ${blocks.join('\n\n')}
       resultSets: parts,
     });
     await emit('status', { step: 'answer', message: '📊 Analyse combinée des résultats...' });
-    const analysis = await this.generateCombinedAnalysisStream(
+    let analysis = await this.generateCombinedAnalysisStream(
       dto.question,
       parts,
       relevantTables,
       sendEvent,
     );
+    const streamNote = notConsultedNote(notConsulted);
+    if (streamNote) {
+      sendEvent('token', { text: streamNote });
+      analysis += streamNote;
+    }
 
     const combinedSql = parts
       .map((p) => `-- ${p.title}\n${p.sqlQuery}`)
@@ -7233,17 +8028,16 @@ ${blocks.join('\n\n')}
       if (part) parts.push(part);
     }
     if (parts.length === 0) return null;
+    const notConsulted = notConsultedTitles(subQuestions, subResults);
 
     await this.conversationManager.addUserMessage(
       conversationId,
       dto.question,
       referenced,
     );
-    const analysis = await this.generateCombinedAnalysis(
-      dto.question,
-      parts,
-      relevantTables,
-    );
+    const analysis =
+      (await this.generateCombinedAnalysis(dto.question, parts, relevantTables)) +
+      notConsultedNote(notConsulted);
     const combinedSql = parts
       .map((p) => `-- ${p.title}\n${p.sqlQuery}`)
       .join('\n\n');
@@ -7555,8 +8349,14 @@ RÉPONSE :`;
       reason?: string;
       /** Demande initiale, quand celle-ci n'est qu'une précision (cible @…). */
       previousQuestion?: string;
+      /**
+       * Réponse déjà affichée avant la compétence (enchaînement « question +
+       * action ») : elle reste en tête de la réponse enregistrée.
+       */
+      preface?: string;
     } = {},
   ): Promise<void> {
+    const withPreface = (text: string) => (options.preface ? `${options.preface}${ANSWER_PART_SEPARATOR}${text}` : text);
     let code = String(dto.skill).trim().toLowerCase();
     this.markMetric({ intent: `SKILL:${code}`.slice(0, 32) });
     let label = this.skills!.label(code);
@@ -7574,7 +8374,14 @@ RÉPONSE :`;
     const question = previousQuestion && previousQuestion !== dto.question.trim()
       ? `${previousQuestion}\nPrécision apportée : ${dto.question}`
       : dto.question;
-    const references = this.skillReferences(code, requestContext.referenced, history, question);
+    let references = this.skillReferences(code, requestContext.referenced, history, question);
+    // Cible écrite dans la question (« la chronologie du dossier DOS-7-0001 ») :
+    // la compétence ne réclame plus une mention @ que le texte donne déjà.
+    const targetTypes = (this.skills?.targets(code) ?? []) as AiSkillTargetType[];
+    if (targetTypes.length && !findTarget(references, targetTypes)) {
+      const fromText = await this.referencesFromQuestion(user as AiUserContext, question, targetTypes);
+      if (fromText.length) references = [...fromText, ...references];
+    }
 
     let conversationId = dto.conversationId;
     if (!conversationId) {
@@ -7720,11 +8527,22 @@ RÉPONSE :`;
     // pour corriger, et les actions recommandées en partent.
     const skillRun = { code, label, question: previousQuestion || dto.question, params: compactSkillParams(params) };
 
+    // Plan sur une table à cycle de vie (ex. reporter une évaluation sur
+    // `dossiers`) : toujours refusé à l'écriture directe. L'analyse de la
+    // compétence est donnée quand même, au lieu d'une erreur qui la perdait.
+    if (outcome.type === 'plan' && outcome.markdown?.trim() && planTouchesLifecycleTables(outcome.plan)) {
+      this.logger.warn(`[SKILL] ${code} : plan sur table à cycle de vie, analyse rendue sans enregistrement`);
+      outcome = {
+        type: 'answer',
+        markdown: `${outcome.markdown.trim()}\n\n_ℹ️ Cette analyse n'est pas enregistrée automatiquement sur la fiche : reportez-la depuis la fiche si besoin._`,
+      };
+    }
     if (outcome.type === 'plan') {
       const plan = outcome.plan;
       await this.aiPermissionService.assertCanWritePlan(user as AiUserContext, plan);
-      // Analyse de la compétence (jugement lu, délais calculés…) au-dessus de la carte.
-      const intro = outcome.markdown?.trim();
+      // Analyse de la compétence (jugement lu, délais calculés…) au-dessus de la carte,
+      // précédée de la réponse d'un enchaînement.
+      const intro = [options.preface, outcome.markdown?.trim()].filter(Boolean).join(ANSWER_PART_SEPARATOR) || undefined;
       sendEvent('confirmation', { plan, conversationId, ...(intro && { intro }) });
       const display = `${intro ? `${intro}\n\n` : ''}⚠️ **Confirmation requise**\n\n${this.formatPlanForDisplay(plan)}`;
       // Carte e-mail : références de la fiche à insérer dans le message.
@@ -7782,12 +8600,12 @@ RÉPONSE :`;
       const draftReferences = await this.skillDraftReferences(references, params, user);
       if (draftReferences.length) extras.draftReferences = draftReferences;
     }
-    await this.conversationManager.addAssistantMessage(conversationId, markdown, undefined, {
+    await this.conversationManager.addAssistantMessage(conversationId, withPreface(markdown), undefined, {
       skill: base.skill,
       ...extras,
     });
     await this.keepGeneratedDocument(conversationId, outcome, label, references);
-    sendEvent('result', { ...base, analysis: markdown, ...extras });
+    sendEvent('result', { ...base, analysis: withPreface(markdown), ...extras });
   }
 
   /**
@@ -8013,6 +8831,88 @@ RÉPONSE :`;
       .map((ref) => ({ type: String(ref.entity ?? ref.type ?? ''), id: ref.id, label: ref.label ?? `#${ref.id}` }))
       .filter((ref) => canonicalTargetType(ref.type));
     return [...fromHistory, ...referenced];
+  }
+
+  /**
+   * Fiches désignées dans le texte : numéros de dossier ou de facture
+   * (« DOS-7-0001 », « FAC-2026-0012 »), sinon un client nommé en toutes
+   * lettres (un seul). Cabinet courant, lignes supprimées et dossiers
+   * confidentiels exclus selon les droits ; aucune fiche si l'utilisateur ne
+   * peut pas lire la table.
+   */
+  private async referencesFromQuestion(
+    user: AiUserContext,
+    question: string,
+    types: AiSkillTargetType[],
+  ): Promise<ReferencedEntityContext[]> {
+    if (!hasActiveTenant() || !question) return [];
+    const tenantId = getCurrentTenantId();
+    const refs: ReferencedEntityContext[] = [];
+    const readable = async (tables: string[]) =>
+      this.aiPermissionService.assertCanReadTables(user, tables).then(() => true, () => false);
+    const codes = [...new Set(question.match(/\b[A-Za-z]{2,6}[-/]?\d{1,4}[-/]\d{1,6}\b/g) ?? [])].slice(0, 3);
+    if (codes.length && types.includes('dossier') && (await readable(['dossiers']))) {
+      const confidential = (await this.aiPermissionService.missingPermissions(user, ['view_dossier_confidential'])).length
+        ? 'AND confidentiality_level = 0'
+        : '';
+      const rows = await this.runAiRead(
+        `SELECT id, dossier_number AS label FROM dossiers WHERE tenant_id = ? AND deleted_at IS NULL ${confidential} AND dossier_number IN (?) LIMIT 3`,
+        [tenantId, codes],
+      ).catch(() => []);
+      refs.push(...rows.map((row: any) => ({ type: 'dossier', id: row.id, label: String(row.label), source: 'mention' as const })));
+    }
+    if (codes.length && types.includes('facture') && (await readable(['factures']))) {
+      const rows = await this.runAiRead(
+        `SELECT id, numero AS label FROM factures WHERE tenant_id = ? AND deleted_at IS NULL AND numero IN (?) LIMIT 3`,
+        [tenantId, codes],
+      ).catch(() => []);
+      refs.push(...rows.map((row: any) => ({ type: 'facture', id: row.id, label: String(row.label), source: 'mention' as const })));
+    }
+    if (!refs.length && types.includes('client') && (await readable(['customer']))) {
+      const rows = await this.runAiRead(
+        `SELECT c.id, COALESCE(NULLIF(TRIM(c.company_name), ''), c.full_name) AS label FROM customer c
+          WHERE c.tenant_id = ? AND c.deleted_at IS NULL
+            AND ((CHAR_LENGTH(c.full_name) >= 4 AND ? LIKE CONCAT('%', c.full_name, '%'))
+              OR (CHAR_LENGTH(c.company_name) >= 4 AND ? LIKE CONCAT('%', c.company_name, '%')))
+          LIMIT 2`,
+        [tenantId, question, question],
+      ).catch(() => []);
+      // Un seul client reconnu : deux homonymes ne désignent personne.
+      if (rows.length === 1) refs.push({ type: 'client', id: rows[0].id, label: String(rows[0].label), source: 'mention' });
+    }
+    return refs;
+  }
+
+  /**
+   * Compétence épinglée (« # », ou réarmée par le chat après une demande de
+   * précision) qui ne vaut pas pour cette demande, sinon null (voir
+   * pinnedSkillFits). Une reprise explicite (passage cité, retouche d'un
+   * document, modèle ou cible choisis) la garde toujours.
+   */
+  private async releasedPinnedSkill(
+    dto: AskQuestionDto,
+    requestContext: RequestContext,
+    history: VisibleHistoryMessage[],
+    user: AiUserContext | string,
+  ): Promise<{ code: string; label: string } | null> {
+    const code = String(dto.skill ?? '').trim().toLowerCase();
+    if (!code || !this.skills?.has(code) || requestContext.quote || dto.textGenerationOnly) return null;
+    const { previousQuestion, ...params } = parseSkillParams(dto.skillParams);
+    if (Object.keys(params).length) return null;
+    const catalog = await this.skills.catalog(user).catch(() => [] as AiSkillCatalogItem[]);
+    // Précision attendue : la fiche que la compétence demandait (mentionnée
+    // dans ce message, pas déjà dans la demande précédente) la garde.
+    const targets = (this.skills.targets(code) ?? []) as AiSkillTargetType[];
+    const previousUser = [...history].reverse().find((message) => message.role === 'user');
+    const known = new Set((previousUser?.refs ?? []).map((ref) => `${canonicalTargetType(ref.entity ?? ref.type)}:${ref.id}`));
+    const fresh = requestContext.referenced.filter(
+      (ref) => !known.has(`${canonicalTargetType(ref.type)}:${ref.id ?? ref.data?.id}`),
+    );
+    const fits = pinnedSkillFits(dto.question, code, catalog, {
+      pending: !!String(previousQuestion ?? '').trim(),
+      freshTarget: targets.length > 0 && !!findTarget(fresh, targets),
+    });
+    return fits ? null : { code, label: this.skills.label(code) };
   }
 
   /**
@@ -8701,7 +9601,7 @@ RÉPONSE (en langage naturel):`;
         user as AiUserContext,
         sql,
       );
-      const validated = await this.validateAndFixQuery(
+      let validated = await this.validateAndFixQuery(
         sql,
         relevantTables,
         schema,
@@ -8716,6 +9616,10 @@ RÉPONSE (en langage naturel):`;
         );
         return null;
       }
+      validated = await this.aiPermissionService.pruneUnreadableJoins(
+        user as AiUserContext,
+        validated,
+      );
       await this.aiPermissionService.assertCanReadSql(
         user as AiUserContext,
         validated,
@@ -8786,7 +9690,7 @@ RÉPONSE (en langage naturel):`;
       if (!retry) return null;
       retry = this.replaceSpecialValues(retry);
       retry = await this.aiPermissionService.pruneUnreadableJoins(user as AiUserContext, retry);
-      const validated = await this.validateAndFixQuery(retry, tables, schema, question);
+      let validated = await this.validateAndFixQuery(retry, tables, schema, question);
       if (
         this.isSyntheticEmptyQuery(validated) ||
         !this.isSelectQuery(validated) ||
@@ -8796,6 +9700,7 @@ RÉPONSE (en langage naturel):`;
         this.logger.warn(`🔁 Relance inclusive écartée (identique, vide ou hors des enregistrements cités)`);
         return null;
       }
+      validated = await this.aiPermissionService.pruneUnreadableJoins(user as AiUserContext, validated);
       await this.aiPermissionService.assertCanReadSql(user as AiUserContext, validated);
       const result = await this.executeSafeQuery(validated);
       this.logger.log(`🔁 Relance inclusive : ${result.rowCount} ligne(s)`);
@@ -10041,18 +10946,18 @@ ${facts.slice(0, 9000)}`
       schema += `${line}\n`;
     }
 
-    // ⚠️ HINT spécial pour la table employee : les noms sont dans user
+    // ⚠️ HINT spécial pour la table employee : les noms sont dans user, table
+    // protégée (refusée par AiDatabasePermissionService) : ne jamais la joindre.
     if (table === 'employee') {
       schema +=
-        '⚠️ employee n\'a PAS de colonnes last_name/first_name : elles sont dans "user" (employee.id = user.id). ' +
-        "Pour le nom d'un collaborateur, fais LEFT JOIN user u ON u.id = employee.id et sélectionne " +
-        "CONCAT(u.first_name, ' ', u.last_name). N'utilise JAMAIS employee.last_name ni employee.first_name.\n";
+        '⚠️ employee n\'a PAS de colonnes last_name/first_name et la table "user" (où sont les noms) est protégée : ' +
+        "ne la joins JAMAIS. Désigne un collaborateur par employee.employee_number et employee.position.\n";
     }
 
     if (table === 'dossier_actions') {
       schema +=
         "⚠️ N'affiche jamais id, definition_id, responsible_user_id ni un UUID : désigne l'action par title ou definition_label. " +
-        "Responsable : LEFT JOIN user u ON u.id = dossier_actions.responsible_user_id, puis CONCAT(u.first_name, ' ', u.last_name) AS responsable. " +
+        "Le nom du responsable n'est pas accessible (table user protégée : ne la joins jamais). " +
         "Une action COMPLETED n'est pas automatiquement facturable : BILLABLE, HOURLY et VACATION sont des traitements facturables; INCLUDED_IN_PACKAGE est inclus au forfait. " +
         "Pour une action prête à mettre sur facture, joins billable_items sur source_type = 'ACTION' AND source_id = dossier_actions.id et exige billable_items.status = 'TO_INVOICE'. " +
         "Pour son montant, sélectionne les montants, la quantité, le prix unitaire et la devise de billable_items. Consulte aussi dossier_billing_profiles via dossier_id et les règles tarifaires avant de déclarer un tarif absent.\n";
@@ -10387,7 +11292,7 @@ ${facts.slice(0, 9000)}`
 
   🎯 **RÈGLES CRITIQUES :**
 
-  1. **IGNORE TOTALEMENT** les colonnes "deleted_at", "deleted_by", "deleted_date"
+  1. **IGNORE TOTALEMENT** les colonnes "deleted_at", "deleted_by", "deleted_date" (les éléments supprimés sont exclus automatiquement)
   2. **NE JAMAIS filtrer** sur ces colonnes dans WHERE
   3. **N'UTILISE JAMAIS** les paramètres nommés comme :dossier_id, :param, etc.
   4. Utilise des alias courts (d = dossiers, c = customers)
@@ -10396,7 +11301,7 @@ ${facts.slice(0, 9000)}`
   7. Pour le timestamp actuel, utilise **NOW()**
   8. Pour comparer une partie d'une date, utilise **DATE()** (ex: WHERE DATE(d.created_at) = CURDATE())
   9. **TOUTES les valeurs doivent être en dur** (pas de placeholders)
-  10. Les colonnes ENUM à codes numériques (ex : enum('0','1',…)) se comparent avec la valeur QUOTÉE : d.status = '8', IN ('8','9'), CASE d.status WHEN '0' THEN … (un entier nu compare l'index de l'ENUM)
+  10. Les colonnes ENUM à codes numériques (ex : enum('0','1',…)) se comparent avec la valeur QUOTÉE : f.status = '5', IN ('3','6'), CASE f.status WHEN '0' THEN … (un entier nu compare l'index de l'ENUM)
 
   ❌ **STRICTEMENT INTERDIT :**
   - DELETE, UPDATE, INSERT, DROP, ALTER, CREATE, TRUNCATE
@@ -10409,7 +11314,7 @@ ${facts.slice(0, 9000)}`
   \`\`\`sql
   SELECT d.id, d.dossier_number, d.title
   FROM dossiers d
-  WHERE d.dossier_number = 'ABC123' AND d.status = 'active'
+  WHERE d.dossier_number = 'ABC123' AND d.status = 'ACTIVE'
   LIMIT 10;
   \`\`\`
 
@@ -10503,7 +11408,8 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
       );
       // Le SELECT doit rester en tête (un commentaire en préfixe casserait le
       // contrôle startsWith('select') en aval et déclencherait un faux re-routage WRITE).
-      return `SELECT NULL AS message WHERE 1=0`;
+      // Marqueur distinct de « rien à chercher » : l'échec est dit tel quel.
+      return FAILED_READ_SQL;
     }
 
     return currentQuery;
@@ -10539,6 +11445,24 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
       }
     }
     this._tenantTablesCache = tables;
+    return tables;
+  }
+
+  /**
+   * Tables à suppression logique (colonne deleted_at) : leurs lignes
+   * supprimées sont exclues de toutes les lectures de l'assistant.
+   */
+  private _softDeleteTablesCache: Set<string> | null = null;
+  private getSoftDeleteTables(): Set<string> {
+    if (this._softDeleteTablesCache) return this._softDeleteTablesCache;
+    const tables = new Set<string>();
+    for (const meta of this.dataSource?.entityMetadatas ?? []) {
+      const softDelete = meta.columns.some((c) => c.databaseName === 'deleted_at');
+      if (softDelete && meta.tableName && meta.tableType !== 'view') {
+        tables.add(meta.tableName.toLowerCase());
+      }
+    }
+    this._softDeleteTablesCache = tables;
     return tables;
   }
 
@@ -10627,6 +11551,7 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
       tenantId: tenantId ?? 0,
       tenantTables: this.getTenantTables(),
       sharedTables: this.getSharedTenantTables(),
+      softDeleteTables: this.getSoftDeleteTables(),
       scopedTables: buildAiScopedTables({
         tenantId,
         userId: metrics?.userProfile?.userId ?? metrics?.scopeUserId ?? null,
@@ -10818,7 +11743,13 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
   }
 
   private prepareReadQuery(sqlQuery: string): string {
-    let preparedQuery = sqlQuery.trim();
+    // Commentaires retirés et base qualifiée normalisée AVANT tout contrôle :
+    // le filtre cabinet et la liste des tables lues reposent sur les noms
+    // simples qui suivent FROM / JOIN.
+    let preparedQuery = normalizeQualifiedTables(
+      stripSqlComments(sqlQuery).trim(),
+      this.currentDatabaseName(),
+    );
 
     preparedQuery = this.replaceSpecialValues(preparedQuery);
     // Un total sans ligne liée (facture sans paiement) vaut 0, pas NULL : sinon
@@ -10845,10 +11776,94 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
    * et la re-router vers la voie WRITE plutôt que de la bloquer.
    */
   private isSelectQuery(sqlQuery: string): boolean {
-    return this.prepareReadQuery(sqlQuery)
+    return stripSqlComments(sqlQuery)
       .trim()
       .toLowerCase()
       .startsWith('select');
+  }
+
+  private sqlEngine?: Promise<SqlEngine>;
+  private aiReadSource?: Promise<DataSource | null>;
+
+  /**
+   * Connexion des lectures IA : compte en lecture seule quand AI_DB_USER est
+   * renseigné (voir scripts/create-ai-readonly-user.sql), sinon la connexion
+   * principale. Un échec d'ouverture est journalisé et retenté à l'appel
+   * suivant ; l'assistant continue sur la connexion principale.
+   */
+  private async readConnection(): Promise<DataSource> {
+    const username = process.env.AI_DB_USER;
+    if (!username) return this.dataSource;
+    this.aiReadSource ??= (async () => {
+      const source = new DataSource({
+        ...(this.dataSource.options as any),
+        name: 'ai-readonly',
+        username,
+        password: process.env.AI_DB_PASSWORD ?? '',
+        entities: [],
+        migrations: [],
+        subscribers: [],
+        synchronize: false,
+        migrationsRun: false,
+        dropSchema: false,
+        poolSize: 5,
+      });
+      try {
+        await source.initialize();
+        this.logger.log('Lectures IA : connexion en lecture seule ouverte');
+        return source;
+      } catch (error) {
+        this.logger.error(
+          `Lectures IA : connexion lecture seule (${username}) impossible, repli sur la connexion principale — ${(error as Error).message}`,
+        );
+        this.aiReadSource = undefined;
+        return null;
+      }
+    })();
+    return (await this.aiReadSource) ?? this.dataSource;
+  }
+
+  /** Moteur SQL détecté une fois (MariaDB ou MySQL), pour la limite de durée. */
+  private detectSqlEngine(source: DataSource): Promise<SqlEngine> {
+    this.sqlEngine ??= Promise.resolve()
+      .then(() => source.query('SELECT VERSION() AS version'))
+      .then((rows: Array<{ version?: unknown }>) => sqlEngineFromVersion(rows?.[0]?.version))
+      .catch(() => 'unknown' as const);
+    return this.sqlEngine;
+  }
+
+  /** Exécute une lecture IA préparée, avec la durée maximale autorisée. */
+  private async runAiRead(sql: string, params?: unknown[]): Promise<any[]> {
+    const source = await this.readConnection();
+    const maxMs = aiSqlMaxExecutionMs();
+    const engine = maxMs > 0 ? await this.detectSqlEngine(source) : 'unknown';
+    return source.query(applyStatementTimeout(sql, engine, maxMs), params);
+  }
+
+  /** Agent à outils pour les lectures (AI_AGENT_MODE=on) ; circuit SQL unique sinon. */
+  private agentEnabled(): boolean {
+    return process.env.AI_AGENT_MODE === 'on';
+  }
+
+  /**
+   * Mode agent : l'agent décide avant tout classifieur quand les règles
+   * locales ne tranchent pas (les cas où detectIntent appellerait le
+   * classifieur), et pour une écriture reconnue localement, qu'il précise de
+   * toute façon avant de la faire planifier. Aide, conseil, conversation et
+   * questions de droit sans ancrage dans le cabinet gardent leur route locale.
+   */
+  private agentDecidesFirst(question: string, signals: SourceSignals | undefined, skill: SkillDetection | null): boolean {
+    const local = this.intentDetectionService.classifyLocal(question);
+    if (local === 'WRITE') return true;
+    // Compétence désignée par un mot-clé : les règles locales ne tranchent plus seules.
+    if (skill?.decisive && skill.code) return local === null || local === 'READ' || local === 'CHAT';
+    return local === null && !(signals && (isDecisiveKnowledgeRoute(signals) || isUnlikelyDatabaseQuestion(signals)));
+  }
+
+  /** Base de l'application : seule base que l'assistant peut lire. */
+  private currentDatabaseName(): string | null {
+    const database = (this.dataSource?.options as { database?: unknown } | undefined)?.database;
+    return typeof database === 'string' && database ? database : process.env.DB_NAME || null;
   }
 
   /**
@@ -10950,7 +11965,17 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
     sqlQuery = withRecordRefs(sqlQuery, (table) => this.hasIdPrimaryKey(table));
 
     // execQuery est la requête nettoyée + enrichie qui sera réellement exécutée
-    const execQuery = this.ensureResultLimit(this.prepareReadQuery(sqlQuery));
+    let execQuery: string;
+    try {
+      execQuery = this.ensureResultLimit(this.prepareReadQuery(sqlQuery));
+    } catch (error) {
+      if (error instanceof ForeignSchemaError) {
+        throw new ForbiddenException(
+          "L'assistant ne lit que les données de l'application.",
+        );
+      }
+      throw error;
+    }
 
     // normalizedQuery (lowercase) sert uniquement à la validation de sécurité
     const normalizedQuery = execQuery.toLowerCase();
@@ -10978,7 +12003,7 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
 
     try {
       // Exécuter execQuery (nettoyée + tenant injecté), pas sqlQuery (l'original brut)
-      let results = await this.dataSource.query(execQuery);
+      let results = await this.runAiRead(execQuery);
       // Enregistrement précis introuvable : une jointure interne vers une
       // table annexe sans correspondance a pu supprimer la ligne → une
       // relance en LEFT JOIN (tenant réinjecté avec la tolérance IS NULL).
@@ -10986,7 +12011,7 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
       if (widened) {
         const retryQuery = this.ensureResultLimit(this.prepareReadQuery(widened));
         try {
-          const retried = await this.dataSource.query(retryQuery);
+          const retried = await this.runAiRead(retryQuery);
           if (retried.length) {
             this.logger.log(`🔁 Résultat vide relancé en LEFT JOIN : ${retried.length} ligne(s)`);
             results = retried;
@@ -11008,6 +12033,12 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
         rowCount: limitedResults.length,
       };
     } catch (error) {
+      if (isStatementTimeoutError(error)) {
+        this.logger.warn(
+          `Requete de lecture IA interrompue : duree maximale (${aiSqlMaxExecutionMs()} ms) depassee`,
+        );
+        throw new Error(AI_SQL_TIMEOUT_MESSAGE);
+      }
       this.logger.error(
         'Echec d execution de la requete de lecture IA',
       );
@@ -11053,15 +12084,19 @@ Retourne UNIQUEMENT la requête SQL corrigée dans un bloc \`\`\`sql.`;
       }
 
       const preparedQuery = this.prepareReadQuery(sqlQuery);
-      await this.dataSource.query(`EXPLAIN ${preparedQuery}`);
+      await (await this.readConnection()).query(`EXPLAIN ${preparedQuery}`);
       return { valid: true };
     } catch (error) {
-      this.logger.warn(
-        'Validation de la requete de lecture IA invalide',
-      );
+      // Le vrai message de la base (« Unknown column 'f.statut' in 'field
+      // list' ») va au correcteur : sans lui, le modèle corrige à l'aveugle.
+      // Il n'est jamais montré à l'utilisateur.
+      const detail = String((error as { sqlMessage?: string })?.sqlMessage ?? (error as Error)?.message ?? '')
+        .replace(/\s+/g, ' ')
+        .slice(0, 300);
+      this.logger.warn(`Validation de la requete de lecture IA invalide : ${detail}`);
       return {
         valid: false,
-        error: 'Requete de lecture invalide',
+        error: detail ? `Requete de lecture invalide : ${detail}` : 'Requete de lecture invalide',
       };
     }
   }

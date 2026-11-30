@@ -1,7 +1,25 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'crypto';
+import {
+  hasActiveTenant,
+  runWithTenantContext,
+} from 'src/core/tenant/tenant.context';
 import { DataSource, EntityManager } from 'typeorm';
-import { ReferenceRegistry, RESERVED_PERMISSIONS } from './reference-registry';
+import { BadRequestException, Injectable } from '@nestjs/common';
+
+import { Cabinet } from '../cabinet/entities/cabinet.entity';
+import { Conversation } from '../chat/entities/conversation.entity';
+import { RolePermission } from '../iam/role-permission/entities/role-permission.entity';
+import { UserRoleAssignment } from '../iam/user-role-assignment/entities/user-role-assignment.entity';
+import { User } from '../iam/user/entities/user.entity';
+import { ProcedureTemplateLifecycle } from '../procedure/entities/procedure-template.entity';
+import { Stage } from '../procedure/entities/stage.entity';
+import { publishSeededProcedureTemplate } from '../procedure/seeder/procedure-template-seeder.utils';
+import {
+  ReferenceProvenance,
+  ReferenceTenantBinding,
+  ReferenceRevision,
+} from './entities/reference-data.entity';
+import { CURRENCIES } from './legacy-currencies';
 import {
   ReferenceItem,
   ReferenceChange,
@@ -9,17 +27,8 @@ import {
   itemId,
   orderItems,
 } from './reference-data.types';
-import {
-  ReferenceProvenance,
-  ReferenceTenantBinding,
-  ReferenceRevision,
-} from './entities/reference-data.entity';
-import { RolePermission } from '../iam/role-permission/entities/role-permission.entity';
-import { User } from '../iam/user/entities/user.entity';
-import { UserRoleAssignment } from '../iam/user-role-assignment/entities/user-role-assignment.entity';
-import { Cabinet } from '../cabinet/entities/cabinet.entity';
-import { Conversation } from '../chat/entities/conversation.entity';
-import { CURRENCIES } from './legacy-currencies';
+import { ReferenceRegistry, RESERVED_PERMISSIONS } from './reference-registry';
+
 
 export interface ReferenceSnapshot {
   rows: Map<string, any[]>;
@@ -133,7 +142,14 @@ export class ReferenceAdapter {
         local.set(id, cabinet);
         continue;
       }
-      const candidates = rows.get(item.kind) ?? [];
+      const candidates =
+        item.kind === 'procedure_templates'
+          ? [...(rows.get(item.kind) ?? [])].sort(
+              (a, b) =>
+                Number(a.lifecycleStatus === ProcedureTemplateLifecycle.RETIRED) -
+                Number(b.lifecycleStatus === ProcedureTemplateLifecycle.RETIRED),
+            )
+          : (rows.get(item.kind) ?? []);
       const relations = this.registry.relationFields(item.kind);
       let row = source?.local_id
         ? candidates.find((r) => String(r.id) === source.local_id)
@@ -243,9 +259,11 @@ export class ReferenceAdapter {
         ].includes(item.kind) && source?.applied.active === false;
       const active = virtualArchive
         ? false
-        : (row.is_active ??
-          row.isActive ??
-          (row.status == null ? true : Number(row.status) !== 0));
+        : row.lifecycleStatus !== undefined
+          ? row.lifecycleStatus !== ProcedureTemplateLifecycle.RETIRED
+          : (row.is_active ??
+            row.isActive ??
+            (row.status == null ? true : Number(row.status) !== 0));
       normalized.set(id, { ...item, active: !!active, values, links });
     }
     return { rows, provenance, local, normalized, cabinet, binding };
@@ -581,6 +599,18 @@ export class ReferenceAdapter {
         chunk: WRITE_CHUNK_SIZE,
       });
     }
+    if (templatesToPublish.size) {
+      const publishAll = async () => {
+        for (const templateId of templatesToPublish) {
+          const stageCount = await em.countBy(Stage, { templateId });
+          if (stageCount > 0) {
+            await publishSeededProcedureTemplate(em, templateId);
+          }
+        }
+      };
+      if (hasActiveTenant()) await publishAll();
+      else await runWithTenantContext(cabinetId, publishAll);
+    }
     // Preserve local currencies not covered by this revision.
     for (const currency of snapshot.binding?.currencies ?? [])
       if (
@@ -710,6 +740,18 @@ export class ReferenceAdapter {
     const columns = new Set(meta.columns.map((c) => c.propertyName));
     if (!item.active) {
       if (!row) return null;
+      if (item.kind === 'procedure_templates') {
+        const retiredAt = new Date();
+        await repo.update(row.id, {
+          lifecycleStatus: ProcedureTemplateLifecycle.RETIRED,
+          retiredAt,
+        });
+        return {
+          ...row,
+          lifecycleStatus: ProcedureTemplateLifecycle.RETIRED,
+          retiredAt,
+        };
+      }
       const flag = ['is_active', 'isActive', 'status'].find((field) =>
         columns.has(field),
       );
@@ -756,10 +798,34 @@ export class ReferenceAdapter {
       row = null;
     } else if (row && item.active && item.kind === 'procedure_templates') {
       // Existing dossiers keep their original template and graph.
-      await repo.update(row.id, { isActive: false });
+      const previousFamilyId = row.familyId || randomUUID();
+      await repo.update(row.id, {
+        lifecycleStatus: ProcedureTemplateLifecycle.RETIRED,
+        retiredAt: new Date(),
+      });
+      const max = await repo
+        .createQueryBuilder('r')
+        .withDeleted()
+        .select('MAX(r.version)', 'version')
+        .where('r.tenant_id=:tenant AND r.family_id=:familyId', {
+          tenant: cabinetId,
+          familyId: previousFamilyId,
+        })
+        .getRawOne();
+      values.familyId = previousFamilyId;
       values.name = item.values.name + ' · réf ' + revisionId;
-      values.version = Number(row.version ?? 1) + 1;
+      values.version = Number(max?.version ?? row.version ?? 1) + 1;
+      values.lifecycleStatus = ProcedureTemplateLifecycle.DRAFT;
+      values.publishedAt = null;
+      values.retiredAt = null;
+      values.contentHash = null;
       row = null;
+    } else if (!row && item.active && item.kind === 'procedure_templates') {
+      values.familyId = values.familyId || randomUUID();
+      values.lifecycleStatus = ProcedureTemplateLifecycle.DRAFT;
+      values.publishedAt = null;
+      values.retiredAt = null;
+      values.contentHash = null;
     } else if (
       row &&
       [

@@ -22,6 +22,7 @@ import { ReferenceDataService } from '../reference-data/reference-data.service';
 import {
   PaymentCustomer,
   PaymentGatewayService,
+  PaymentReturnContext,
   PaymentStartResult,
 } from './payment/payment-gateway.service';
 import { PaymentMethodsService } from './payment/payment-methods.service';
@@ -577,13 +578,47 @@ export class SubscriptionsService {
 
   // ── Paiement (passerelle) ─────────────────────────────────────────────────
 
+  /** Catalogue temps réel BisoPay (pays, opérateurs, frais, numéros Sandbox). */
+  async getBisoPayCatalog(
+    cabinetId: number,
+    input: { amount?: number; currency?: string; country?: string } = {},
+  ) {
+    const current = await this.getCurrent(cabinetId);
+    const amount =
+      input.amount && Number(input.amount) > 0
+        ? Number(input.amount)
+        : Number(current.pending_payment?.amount ?? 10000);
+    const currency =
+      input.currency || current.pending_payment?.currency || current.subscription?.currency || 'XAF';
+    return this.gateway.getBisoPayCatalog({
+      amount,
+      currency,
+      country: input.country,
+    });
+  }
+
+  /** Informations de routage du cabinet (pour rediriger proprement après paiement). */
+  async findCabinetRouting(cabinetId: number) {
+    const cabinet = await this.cabinetRepo.findOne({ where: { id: cabinetId } });
+    if (!cabinet) return null;
+    return { code: cabinet.code, routing_mode: cabinet.routing_mode };
+  }
+
   /**
    * Démarre le paiement de l'échéance due avec le moyen choisi : session en
-   * ligne (URL de la passerelle) ou instructions d'un moyen manuel.
+   * ligne (URL de la passerelle, push Mobile Money BisoPay) ou instructions
+   * d'un moyen manuel.
    */
   async initiatePaymentForCurrent(
     cabinetId: number,
-    input: { methodCode?: string; customer?: Partial<PaymentCustomer> } = {},
+    input: {
+      methodCode?: string;
+      channel?: string | null;
+      country?: string | null;
+      msisdn?: string | null;
+      returnContext?: PaymentReturnContext | null;
+      customer?: Partial<PaymentCustomer>;
+    } = {},
   ): Promise<PaymentStartResult> {
     const sub = await this.getRawCurrent(cabinetId);
     if (!sub) throw new NotFoundException('Aucun abonnement pour ce cabinet');
@@ -610,7 +645,7 @@ export class SubscriptionsService {
     const cabinet = await this.cabinetRepo.findOne({ where: { id: cabinetId } });
     const plan = sub.plan ?? (await this.planRepo.findOne({ where: { id: sub.plan_id } }));
     const description = `Abonnement ${plan?.name ?? ''} — ${cabinet?.name ?? `cabinet ${cabinetId}`}`.trim();
-    return this.gateway.start(
+    const result = await this.gateway.start(
       payment,
       method,
       {
@@ -619,7 +654,20 @@ export class SubscriptionsService {
         phone: input.customer?.phone ?? cabinet?.contact_phone ?? null,
       },
       description,
+      {
+        channel: input.channel,
+        country: input.country,
+        msisdn: input.msisdn,
+        returnContext: input.returnContext,
+      },
     );
+    // Si la passerelle confirme immédiatement (ex. BisoPay Sandbox …01), on
+    // relit et confirme aussitôt côté serveur pour activer l'abonnement.
+    if (result.kind === 'gateway' && result.status === 'paid') {
+      const reconciled = await this.reconcilePayment(payment).catch(() => result.status);
+      result.status = reconciled === 'paid' ? 'paid' : 'processing';
+    }
+    return result;
   }
 
   // ── Crédits IA ────────────────────────────────────────────────────────────
@@ -632,7 +680,15 @@ export class SubscriptionsService {
    */
   async purchaseAiCredits(
     cabinetId: number,
-    input: { packId: number; methodCode?: string; customer?: Partial<PaymentCustomer> },
+    input: {
+      packId: number;
+      methodCode?: string;
+      channel?: string | null;
+      country?: string | null;
+      msisdn?: string | null;
+      returnContext?: PaymentReturnContext | null;
+      customer?: Partial<PaymentCustomer>;
+    },
   ): Promise<PaymentStartResult> {
     const sub = await this.getRawCurrent(cabinetId);
     if (!sub) throw new NotFoundException('Aucun abonnement pour ce cabinet');
@@ -675,7 +731,7 @@ export class SubscriptionsService {
       }),
     );
     const cabinet = await this.cabinetRepo.findOne({ where: { id: cabinetId } });
-    return this.gateway.start(
+    const result = await this.gateway.start(
       payment,
       method,
       {
@@ -684,7 +740,18 @@ export class SubscriptionsService {
         phone: input.customer?.phone ?? cabinet?.contact_phone ?? null,
       },
       `Crédits IA ${pack.name} — ${cabinet?.name ?? `cabinet ${cabinetId}`}`.trim(),
+      {
+        channel: input.channel,
+        country: input.country,
+        msisdn: input.msisdn,
+        returnContext: input.returnContext ?? 'abonnement',
+      },
     );
+    if (result.kind === 'gateway' && result.status === 'paid') {
+      const reconciled = await this.reconcilePayment(payment).catch(() => result.status);
+      result.status = reconciled === 'paid' ? 'paid' : 'processing';
+    }
+    return result;
   }
 
   /**
@@ -716,7 +783,11 @@ export class SubscriptionsService {
     if (payment.status !== 'pending') return payment.status;
     const result = await this.gateway.verify(payment);
     if (!result) return payment.status;
-    payment.provider_payload = { ...(result.raw ?? {}), channel: result.channel ?? null };
+    payment.provider_payload = {
+      ...(payment.provider_payload ?? {}),
+      ...(result.raw ?? {}),
+      channel: result.channel ?? payment.provider_payload?.channel ?? null,
+    };
 
     if (result.status === 'paid') {
       const due = Number(payment.amount);
@@ -1047,7 +1118,7 @@ export class SubscriptionsService {
     const candidates = await this.payRepo
       .createQueryBuilder('p')
       .where("p.status = 'pending'")
-      .andWhere("p.provider IN ('cinetpay','notchpay','stripe')")
+      .andWhere("p.provider IN ('bisopay','cinetpay','notchpay','stripe')")
       .andWhere('p.reference IS NOT NULL')
       .andWhere('p.updated_at < :recent', { recent: new Date(now - 10 * 60_000) })
       .getMany();

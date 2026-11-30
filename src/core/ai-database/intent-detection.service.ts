@@ -232,14 +232,40 @@ export class IntentDetectionService {
        * répondre SKILL:<code> quand l'une d'elles y répond clairement.
        */
       skillCandidates?: SkillCandidate[];
+      /** Nombre de compétences présentées au classifieur (3 par défaut). */
+      maxSkillCandidates?: number;
+      /** Mode agent : une demande de message ou de rédaction n'est pas une écriture locale. */
+      preferSkills?: boolean;
+      /** false : une demande d'écriture est seulement reconnue, sans plan (l'agent le demandera). */
+      planWrites?: boolean;
+      /** Mode agent : compétence désignée par un mot-clé, à faire confirmer par le classifieur. */
+      keywordSkill?: string;
       /** Le chat sait traiter plusieurs demandes enchaînées dans une réponse. */
       allowComposite?: boolean;
     } = {},
   ): Promise<IntentDetectionResult> {
     // 1️⃣ Pré-filtre rapide : éviter un appel LLM pour les WRITE évidents
-    const localClass = options.forceWrite
+    let localClass = options.forceWrite
       ? 'WRITE'
       : this.classifyLocal(question);
+    // Mode agent : « envoie un message », « prépare une relance » ne sont pas
+    // des écritures de fiche ; le classifieur, qui voit les compétences,
+    // tranche. Les vrais verbes d'écriture (crée, modifie, supprime…) restent locaux.
+    // Mode agent : un mot-clé désigne une compétence (« délai d'appel ») ; les
+    // règles locales de conversation, de conseil ou de lecture ne tranchent
+    // plus seules, le classifieur (qui voit cette compétence en tête) décide.
+    if (options.keywordSkill && (localClass === 'CHAT' || localClass === 'ADVICE' || localClass === 'READ')) {
+      localClass = null;
+    }
+    if (
+      localClass === 'WRITE' &&
+      !options.forceWrite &&
+      options.preferSkills &&
+      (options.skillCandidates?.length ?? 0) > 0 &&
+      !this.WRITE_VERB.test(this.normalizeText(question))
+    ) {
+      localClass = null;
+    }
     const isObviousWrite = options.forceWrite || localClass === 'WRITE';
     // Demande d'agir sans équivoque (mode écriture choisi, ou verbe correctif) :
     // le planner ne peut répondre ni READ ni ADVICE, sinon « corrige les points
@@ -273,6 +299,7 @@ export class IntentDetectionService {
 
     if (
       !isObviousWrite &&
+      !options.keywordSkill &&
       options.signals &&
       isDecisiveKnowledgeRoute(options.signals)
     ) {
@@ -356,6 +383,12 @@ export class IntentDetectionService {
         return { type: 'READ', requiresConfirmation: false, ...(reason && { reason }) };
       }
       // lightClass === 'WRITE' → on laisse tomber dans la branche WRITE ci-dessous
+    }
+
+    // Mode agent : l'agent résout d'abord les références, puis demande lui-même
+    // un plan précis ; planifier ici ferait payer le planificateur deux fois.
+    if (options.planWrites === false && !options.forceWrite) {
+      return { type: 'WRITE', requiresConfirmation: true, ...(writeReason && { reason: writeReason }) };
     }
 
     // 2️⃣ Générer le schéma d'écriture
@@ -909,7 +942,8 @@ Réponds UNIQUEMENT avec le JSON, rien d'autre.`;
       // Demandes d'explication hors-métier
       /\b(explique|expliquer|raconte|raconter|decris|decrire|resume|resumer|traduis|traduire|convertis|convertir)\b.*\b(mot|phrase|texte|concept|notion|theorie|principe|loi\s+de|theorem|equation|reaction)\b/,
       // Questions "qui est / qui a / qui était"
-      /\bqui\s+(est|etait|a\s+(invente|decouvert|cree|ecrit|fonde|gagne|remporte))\b/,
+      // (« qu'est-ce qui est prêt à facturer ? » n'est pas « qui est X ? »)
+      /(?<!est[- ]ce\s)\bqui\s+(est|etait|a\s+(invente|decouvert|cree|ecrit|fonde|gagne|remporte))\b/,
       // Questions de conversation courante
       /\b(quel\s+(?:est\s+le\s+sens|temps\s+fait|jour\s+(?:sommes|est|on\s+est)|age|heure))\b/,
       // Culture générale directe
@@ -957,7 +991,7 @@ Réponds UNIQUEMENT avec le JSON, rien d'autre.`;
 
   /** Marqueurs d'une question de connaissance juridique (texte normalisé). */
   private readonly LEGAL_KNOWLEDGE =
-    /\b(?:procedures?\s+(?:pour|a\s+suivre|de\s+|d')|delais?\s+(?:d'|de\s+|pour\s+)|prescription|article\s+\d+|code\s+(?:civil|penal|du\s+travail|de\s+procedure|de\s+commerce|cima|general\s+des\s+impots)|acte\s+uniforme|ohada|jurisprudence|doctrine|loi\s+(?:n|no|du|sur|relative)\b|que\s+dit\s+la\s+loi|en\s+droit\b|droit\s+(?:camerounais|francais|ohada|civil|penal|commercial|du\s+travail|administratif|foncier|de\s+la\s+famille|des\s+affaires)|qu'est[- ]ce\s+qu|c'est\s+quoi|definition|difference\s+entre|comment\s+se\s+deroule|etapes?\s+d'une?\b|conditions?\s+(?:d'|de\s+|pour\s+)|voies?\s+de\s+recours|recours\s+possibles?|est[- ]il\s+possible\s+de|a-t-on\s+le\s+droit|peut[- ]on\b|competence\s+(?:du|d'un|des)\s+(?:tribunal|juge|juridiction))/;
+    /\b(?:procedures?\s+(?:pour|a\s+suivre|de\s+|d')|delais?\s+(?:d'|de\s+|pour\s+)|prescription|article\s+\d+|code\s+(?:civil|penal|du\s+travail|de\s+procedure|de\s+commerce|cima|general\s+des\s+impots)|acte\s+uniforme|ohada|jurisprudence|doctrine|loi\s+(?:n|no|du|sur|relative)\b|que\s+dit\s+la\s+loi|en\s+droit\b|droit\s+(?:camerounais|francais|ohada|civil|penal|commercial|du\s+travail|administratif|foncier|de\s+la\s+famille|des\s+affaires)|qu'est[- ]ce\s+qu(?:e\b|')|c'est\s+quoi|definition|difference\s+entre|comment\s+se\s+deroule|etapes?\s+d'une?\b|conditions?\s+(?:d'|de\s+|pour\s+)|voies?\s+de\s+recours|recours\s+possibles?|est[- ]il\s+possible\s+de|a-t-on\s+le\s+droit|peut[- ]on\b|competence\s+(?:du|d'un|des)\s+(?:tribunal|juge|juridiction))/;
 
   /**
    * Ancrage dans les données du cabinet : possessifs, démonstratifs, numéro
@@ -1168,11 +1202,17 @@ Réponds UNIQUEMENT avec le JSON, rien d'autre.`;
       history?: string;
       signals?: SourceSignals;
       skillCandidates?: SkillCandidate[];
+      /** Nombre de compétences présentées au classifieur (3 par défaut). */
+      maxSkillCandidates?: number;
+      /** Mode agent : une demande de message ou de rédaction n'est pas une écriture locale. */
+      preferSkills?: boolean;
       allowComposite?: boolean;
     } = {},
   ): Promise<LightClassification> {
     const signalsBlock = options.signals ? describeSignals(options.signals) : '';
-    const candidates = (options.skillCandidates ?? []).slice(0, 3);
+    // Mode agent : tout le catalogue (descriptions abrégées) ; sinon les 3
+    // compétences évoquées par les mots-clés.
+    const candidates = (options.skillCandidates ?? []).slice(0, options.maxSkillCandidates ?? 3);
     // La même phrase n'a pas le même sens dans une autre conversation
     // (« et celle-ci ? ») : l'historique et les indices font partie de la clé.
     const cacheKey = [
@@ -1217,8 +1257,8 @@ ${signalsBlock}
     }
 ${candidates.length ? `
 Compétences du chat qui pourraient répondre (actions spécialisées qui préparent un brouillon ou un calcul, toujours validé par l'utilisateur) :
-${candidates.map((candidate) => `- ${candidate.code} : ${candidate.label} — ${candidate.description}`).join('\n')}
-Si la demande demande de RÉALISER l'une de ces actions (préparer, rédiger, envoyer, calculer, analyser… pour un client, un dossier ou un document du cabinet), réponds SKILL:<code> (ex. SKILL:${candidates[0].code}). Une simple question de connaissance (« quel est le délai d'appel ? ») reste CHAT ; une consultation des données reste READ.
+${candidates.map((candidate) => `- ${candidate.code} : ${candidate.label} — ${candidates.length > 3 ? candidate.description.slice(0, 110) : candidate.description}`).join('\n')}
+Si la demande demande de RÉALISER l'une de ces actions (préparer, rédiger, envoyer, calculer, analyser… pour un client, un dossier ou un document du cabinet), réponds SKILL:<code> (ex. SKILL:${candidates[0].code}).${candidates.length > 3 ? ` Choisis la compétence d'après le BUT de la demande, pas d'après un mot. Envoyer, rédiger ou préparer un message, un courrier, une relance ou un document = SKILL (la compétence prépare un brouillon à valider) ; WRITE = créer, modifier ou supprimer une fiche (client, dossier, facture, audience, paiement, tâche).` : ''} Une simple question de connaissance (« quel est le délai d'appel ? ») reste CHAT ; une consultation des données reste READ.
 ${candidates.some((candidate) => candidate.code === TEMPLATE_SKILLS.produce || candidate.code === TEMPLATE_SKILLS.manage) ? `⚠️ Une demande qui porte sur un MODÈLE du cabinet (modèle de document, de facture, de mail, gabarit, template, « ce modèle » cité plus tôt dans l'historique) n'est jamais READ : les modèles ne sont pas des données à lister en SQL. Pour produire un document à partir d'un modèle (« rédige un document sur la base de ce modèle facture client »), réponds SKILL:${TEMPLATE_SKILLS.produce} ; pour chercher, lister, lire ou modifier le modèle lui-même, réponds SKILL:${TEMPLATE_SKILLS.manage}.
 ` : ''}` : ''}${options.allowComposite ? `
 Si la demande enchaîne EXPLICITEMENT deux demandes de natures différentes (reliées par « et », « puis », « ensuite »), réponds leurs types dans l'ordre, reliés par « + » (ex. HELP+READ${candidates.length ? `, READ+SKILL:${candidates[0].code}` : ''}). Une seule demande, même longue : un seul type.

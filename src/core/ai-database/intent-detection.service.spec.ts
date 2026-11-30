@@ -13,6 +13,14 @@ describe('IntentDetectionService local classifier', () => {
     ).toBe('HELP');
   });
 
+  it('« qu’est-ce qui » porte sur les données du cabinet, pas sur une définition', () => {
+    // Mesuré par le banc : « Qu'est-ce qui est prêt à être facturé ? » partait
+    // en conversation générale (« je n'ai pas accès aux données »).
+    expect(service.classifyLocal("Qu'est-ce qui est prêt à être facturé ?")).not.toBe('CHAT');
+    expect(service.classifyLocal("Qu'est-ce qui reste à payer ?")).not.toBe('CHAT');
+    expect(service.classifyLocal("Qu'est-ce que la prescription en droit civil ?")).toBe('CHAT');
+  });
+
   it('detects help for client procedure questions', () => {
     expect(service.classifyLocal('comment creer un client ?')).toBe('HELP');
   });
@@ -99,6 +107,56 @@ describe('IntentDetectionService local classifier', () => {
       expect(result.type).toBe('WRITE');
       expect(result.writePlan).toBeUndefined();
       expect(result.writePlanError).toContain('WRITE');
+    });
+  });
+
+  describe('mode agent : messages et rédactions confiés au classifieur', () => {
+    const skillCandidates = [
+      { code: 'whatsapp', label: 'Message WhatsApp', description: 'Prépare un message au client' },
+      { code: 'relancer_impayes', label: 'Relance des impayés', description: 'Prépare la relance des factures impayées' },
+    ];
+    const classifierSays = (answer: string) => ({ invoke: jest.fn(async () => ({ content: answer })) }) as any;
+
+    it('« envoie un petit message… » : la compétence choisie par le classifieur, pas une écriture locale', async () => {
+      const llm = classifierSays('SKILL:whatsapp');
+      const result = await service.detectIntent(
+        'Envoie un petit message au client du dossier DOS-7-0001 pour lui rappeler sa prochaine audience.',
+        llm, '', { skillCandidates, maxSkillCandidates: 60, preferSkills: true },
+      );
+      expect(result).toMatchObject({ type: 'SKILL', skill: 'whatsapp' });
+      expect(llm.invoke).toHaveBeenCalled();
+    });
+
+    it('planWrites=false : l’écriture est reconnue sans appeler le planificateur', async () => {
+      const planner = classifierSays('{"type":"WRITE","operations":[]}');
+      const result = await service.detectIntent('Crée un client nommé Paul Test', classifierSays('READ'), '', {
+        planWrites: false, plannerLlm: planner,
+      });
+      expect(result).toMatchObject({ type: 'WRITE', requiresConfirmation: true });
+      expect(result.writePlan).toBeUndefined();
+      expect(planner.invoke).not.toHaveBeenCalled();
+    });
+
+    it('compétence désignée par mot-clé : le classifieur tranche, pas la règle locale de connaissance', async () => {
+      const question = "Calcule le délai d'appel pour le dossier DOS-7-0001.";
+      const candidates = [{ code: 'delais_procedure', label: 'Délais de procédure', description: 'Calcule un délai' }];
+      const llm = classifierSays('SKILL:delais_procedure');
+      const result = await service.detectIntent(question, llm, '', {
+        skillCandidates: candidates, preferSkills: true, keywordSkill: 'delais_procedure',
+      });
+      expect(result).toMatchObject({ type: 'SKILL', skill: 'delais_procedure' });
+      expect(llm.invoke).toHaveBeenCalled();
+    });
+
+    it('« crée un client… » reste une écriture décidée localement', async () => {
+      const llm = classifierSays('SKILL:whatsapp');
+      const planner = classifierSays('{"type":"WRITE","operations":[]}');
+      await service.detectIntent('Crée un client nommé Paul Test', llm, '', {
+        skillCandidates, preferSkills: true, plannerLlm: planner,
+      });
+      // Décidé localement : le classifieur n'est pas consulté, le planificateur d'écriture l'est.
+      expect(llm.invoke).not.toHaveBeenCalled();
+      expect(planner.invoke).toHaveBeenCalled();
     });
   });
 

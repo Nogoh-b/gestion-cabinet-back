@@ -58,9 +58,53 @@ La migration `1785169034000-EncryptCabinetSmtpConfig` chiffre les anciennes
 configurations SMTP en AES-256-GCM puis efface leur valeur claire. Elle échoue
 si une configuration claire existe sans `SETTINGS_ENCRYPTION_KEY`.
 
-L'assistant IA exige `AI_ENABLED=true`, un administrateur et la permission
-`use_ai_assistant`. Le frontend exige en plus
-`NEXT_PUBLIC_AI_ENABLED=true`.
+L'assistant IA exige le module « ai » dans le forfait du cabinet et, pour
+l'utilisateur, le rôle administrateur du cabinet ou la permission
+`use_ai_assistant` (accordée par défaut à tous les rôles sauf `client`,
+retirable depuis Paramètres › Rôles). `AI_ENABLED=false` coupe l'IA sur le
+serveur. Les endpoints techniques (`/execute`, `/schema*`, `/metrics`,
+`/visible-tables`) sont réservés au super administrateur.
+
+`AI_AGENT_MODE=on` confie les questions de lecture à un agent à outils
+métier (`src/core/ai-database/agent/`) : le modèle choisit des outils testés
+(factures, chiffres de facturation, synthèse d'un dossier, audiences, actions,
+recherche…), lit leurs résultats puis rédige la réponse à partir de ces seuls
+résultats. La logique du cabinet (reste à payer, factures annulées, lignes
+supprimées, cabinet courant) y est codée une fois en SQL paramétré. Sans
+outil adapté, l'agent garde le circuit SQL habituel en dernier recours.
+L'agent choisit aussi une compétence (relance, délai de procédure…), demande
+une précision quand la cible est ambiguë (homonymes) et prépare les écritures
+(« enregistre un paiement sur la plus ancienne facture impayée de X ») : il
+retrouve d'abord les fiches visées, puis le plan est **toujours** présenté sur
+une carte de confirmation ; rien n'est écrit avant le clic de l'utilisateur.
+Il enchaîne lecture et action (« qui nous doit le plus ? prépare-lui une mise en
+demeure ») : la réponse est affichée, puis la compétence ou la carte porte sur
+la fiche trouvée, avec ses chiffres. « Que dois-je faire aujourd'hui ? » donne un
+point du jour (audiences proches, retards, factures à relancer, éléments à
+facturer) terminé par les prochaines étapes. Les fiches lues sont citées par la
+réponse : les actions recommandées et la demande suivante les visent.
+Quand les règles locales ne tranchent pas, l'agent décide en premier : le
+classifieur d'intention (environ 3 000 jetons avec le catalogue des
+compétences) n'est appelé que si l'agent ne prend pas la demande. Les actions
+métier marquées `direct` (ajouter ou retirer un collaborateur d'un dossier,
+changer l'avocat responsable, envoyer une facture) sont lancées par l'agent
+lui-même (outil `action_metier`, une opération par fiche, sans second appel au
+modèle) et passent par les commandes de la fiche, toujours sur la carte de
+confirmation. Une demande à l'impératif reste une action même terminée par
+« ? ». L'outil `equipe` et le filtre `membre` des dossiers répondent aux
+questions sur les collaborateurs ; un collaborateur mentionné (@) devient « le »,
+« lui » de la demande suivante. Dans les deux modes, ces actions d'équipe sont
+aussi proposées au planificateur, et une compétence épinglée dans le chat
+(« # », ou gardée en attente d'une précision) est mise de côté, sans appel au
+modèle, quand la demande n'a visiblement rien à voir avec elle.
+`off` (défaut) conserve le circuit actuel. Mesurer avant d'activer :
+`npm run eval:ai` (voir `docs/ai-eval.md`).
+
+Les requêtes SQL de l'assistant sont limitées par `AI_SQL_MAX_EXECUTION_MS`
+(15 000 ms par défaut). Pour qu'elles passent par un compte MySQL en lecture
+seule, renseigner `AI_DB_USER` et `AI_DB_PASSWORD` (voir
+`scripts/create-ai-readonly-user.sql`) ; sans ces variables, la connexion
+principale est utilisée.
 
 Les utilisateurs de démonstration ne sont créés que si
 `ALLOW_DEMO_USER_SEED=true`, uniquement hors production, avec des mots de passe
