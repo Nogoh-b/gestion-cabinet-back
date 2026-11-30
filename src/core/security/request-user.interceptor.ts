@@ -36,6 +36,7 @@ export class RequestUserInterceptor implements NestInterceptor {
           userId: Number(user.id),
           role: user.role,
           permissions: Array.isArray(user.permissions) ? user.permissions : [],
+          impersonating: Boolean(user.impersonation),
         },
         () => {
           next.handle().subscribe({

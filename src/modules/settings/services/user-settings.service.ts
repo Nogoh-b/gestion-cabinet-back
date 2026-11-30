@@ -3,7 +3,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Cabinet } from 'src/modules/cabinet/entities/cabinet.entity';
 import {
+  ONBOARDING_CHECKLIST_STEPS,
   ONBOARDING_PROFILES,
+  OnboardingChecklistStepId,
   OnboardingProfile,
   OnboardingSkippedSteps,
   OnboardingToursState,
@@ -62,6 +64,9 @@ function mergeOnboardingTours(
     if (steps && id.length <= 64) skipped[id] = steps;
     else delete skipped[id];
   }
+  // Les étapes « Premiers pas » sont écrites uniquement par le serveur (créations
+  // de l'utilisateur) ; une remise à zéro (`reset: true`) les remet à 0/7.
+  const checklist = patch.reset ? undefined : cleanChecklist(current?.checklist);
   return {
     seen,
     disabled:
@@ -73,7 +78,23 @@ function mergeOnboardingTours(
     ...(Object.keys(skipped).length && {
       skipped: Object.fromEntries(Object.entries(skipped).slice(0, 100)),
     }),
+    ...(checklist && { checklist }),
   };
+}
+
+function cleanChecklist(
+  value: unknown,
+): Partial<Record<OnboardingChecklistStepId, string>> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const entries = Object.entries(value as Record<string, unknown>).filter(
+    ([id, stamp]) =>
+      (ONBOARDING_CHECKLIST_STEPS as readonly string[]).includes(id) &&
+      typeof stamp === 'string' &&
+      stamp.length > 0,
+  );
+  return entries.length
+    ? (Object.fromEntries(entries) as Partial<Record<OnboardingChecklistStepId, string>>)
+    : undefined;
 }
 
 /** Étapes sautées valides (version et indices entiers), sinon null : rien à rattraper. */

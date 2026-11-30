@@ -165,6 +165,19 @@ export class UserSettings extends TenantEntity {
   onboarding_tours: OnboardingToursState | null;
 }
 
+export const ONBOARDING_CHECKLIST_STEPS = [
+  'client',
+  'dossier',
+  'audience',
+  'document',
+  'facture',
+  'ai',
+  'team',
+] as const;
+
+export type OnboardingChecklistStepId =
+  (typeof ONBOARDING_CHECKLIST_STEPS)[number];
+
 export interface OnboardingToursState {
   seen: Record<string, string>;
   disabled?: boolean;
@@ -175,6 +188,11 @@ export interface OnboardingToursState {
    * visite et pour sa version : présentées dès que l'élément apparaît.
    */
   skipped?: Record<string, OnboardingSkippedSteps>;
+  /**
+   * Étapes « Premiers pas » accomplies par cet utilisateur depuis la mise en
+   * place de la fonctionnalité (ou sa dernière remise à zéro) : `{ [stepId]: "ISO" }`.
+   */
+  checklist?: Partial<Record<OnboardingChecklistStepId, string>>;
 }
 
 export interface OnboardingSkippedSteps {

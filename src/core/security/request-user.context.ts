@@ -11,6 +11,8 @@ export interface RequestUserStore {
   userId: number;
   role?: string;
   permissions: string[];
+  /** true pendant une session support (« en tant que »). */
+  impersonating?: boolean;
   /**
    * Dossiers confidentiels explicitement ouverts à l'appelant, résolus une
    * seule fois par requête (cache rempli à la première lecture filtrée).

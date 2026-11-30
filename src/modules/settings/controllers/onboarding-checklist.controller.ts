@@ -15,6 +15,11 @@ export class OnboardingChecklistController {
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Étapes de démarrage déjà accomplies' })
   async get(@Req() req: Request) {
-    return this.checklist.get(Number((req.user as any)?.id));
+    const user = req.user as any;
+    const tenantId = Number(user?.tenantId);
+    return this.checklist.get(
+      Number(user?.id),
+      Number.isInteger(tenantId) && tenantId > 0 ? tenantId : undefined,
+    );
   }
 }

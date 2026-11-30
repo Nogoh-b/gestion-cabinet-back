@@ -1,70 +1,147 @@
 import { Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, Repository } from 'typeorm';
-import { AiRequestLog } from 'src/core/ai-database/entities/ai-request-log.entity';
-import { Audience } from 'src/modules/audiences/entities/audience.entity';
-import { Customer } from 'src/modules/customer/customer/entities/customer.entity';
-import { DocumentCustomer } from 'src/modules/documents/document-customer/entities/document-customer.entity';
-import { Dossier } from 'src/modules/dossiers/entities/dossier.entity';
-import { Facture } from 'src/modules/facture/entities/facture.entity';
-import { User } from 'src/modules/iam/user/entities/user.entity';
+import { InjectDataSource } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
+import {
+  TenantContext,
+  getCurrentTenantId,
+  hasActiveTenant,
+} from 'src/core/tenant/tenant.context';
+import {
+  ONBOARDING_CHECKLIST_STEPS,
+  OnboardingChecklistStepId,
+} from '../entities/user-settings.entity';
+import { UserSettingsService } from './user-settings.service';
 
-export type OnboardingChecklistStepId =
-  | 'client'
-  | 'dossier'
-  | 'audience'
-  | 'document'
-  | 'facture'
-  | 'ai'
-  | 'team';
+export { ONBOARDING_CHECKLIST_STEPS, OnboardingChecklistStepId };
 
 export interface OnboardingChecklistDto {
   steps: { id: OnboardingChecklistStepId; done: boolean }[];
 }
 
+function parseJson(value: unknown): any {
+  if (!value) return null;
+  if (typeof value === 'object') return value;
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    return null;
+  }
+}
+
+function isRecordedStamp(value: unknown): boolean {
+  if (value == null) return false;
+  const text = String(value).trim();
+  return text.length > 0 && text !== 'null' && text !== '""' && text !== 'false';
+}
+
 /**
- * Liste « Premiers pas » : chaque étape est cochée d'après les données réelles
- * du cabinet (le patch tenant limite chaque `count` au cabinet courant). Seule
- * la question à l'IA est propre à l'utilisateur.
+ * Liste « Premiers pas » propre à chaque utilisateur : chaque étape est cochée
+ * uniquement lorsque l'utilisateur connecté réalise l'action lui-même depuis la
+ * mise en place de la fonctionnalité (ou sa dernière remise à zéro).
  */
 @Injectable()
 export class OnboardingChecklistService {
   constructor(
-    @InjectRepository(Customer) private readonly customers: Repository<Customer>,
-    @InjectRepository(Dossier) private readonly dossiers: Repository<Dossier>,
-    @InjectRepository(Audience) private readonly audiences: Repository<Audience>,
-    @InjectRepository(DocumentCustomer) private readonly documents: Repository<DocumentCustomer>,
-    @InjectRepository(Facture) private readonly factures: Repository<Facture>,
-    @InjectRepository(AiRequestLog) private readonly aiRequests: Repository<AiRequestLog>,
-    @InjectRepository(User) private readonly users: Repository<User>,
+    @InjectDataSource() private readonly db: DataSource,
+    private readonly userSettings: UserSettingsService,
+    private readonly tenantContext: TenantContext,
   ) {}
 
-  async get(userId: number): Promise<OnboardingChecklistDto> {
-    // `take: 1` suffit : on veut savoir s'il en existe, pas combien.
-    const exists = (repo: Repository<any>, where: object = {}) =>
-      repo.count({ where, take: 1 }).then((n) => n > 0);
-
-    const [client, dossier, audience, document, facture, ai, staff] = await Promise.all([
-      exists(this.customers),
-      exists(this.dossiers),
-      exists(this.audiences),
-      exists(this.documents),
-      exists(this.factures),
-      exists(this.aiRequests, { user_id: userId }),
-      // Comptes du cabinet, hors comptes du portail client.
-      this.users.count({ where: { customer: IsNull() } }),
-    ]);
-
+  async get(userId: number, tenantId?: number): Promise<OnboardingChecklistDto> {
+    const done = await this.readDoneSteps(userId, tenantId);
     return {
-      steps: [
-        { id: 'client', done: client },
-        { id: 'dossier', done: dossier },
-        { id: 'audience', done: audience },
-        { id: 'document', done: document },
-        { id: 'facture', done: facture },
-        { id: 'ai', done: ai },
-        { id: 'team', done: staff > 1 },
-      ],
+      steps: ONBOARDING_CHECKLIST_STEPS.map((id) => ({
+        id,
+        done: done.has(id),
+      })),
     };
+  }
+
+  /**
+   * Enregistre qu'un utilisateur a accompli une étape des « Premiers pas ».
+   * Sans effet si l'étape est déjà cochée ; fusionne uniquement `$.checklist.<step>`
+   * afin de ne jamais écraser les visites vues (`seen`, `skipped`, `profile`).
+   */
+  async markStepDone(
+    userId: number,
+    tenantId: number,
+    step: OnboardingChecklistStepId,
+  ): Promise<void> {
+    if (
+      !Number.isInteger(userId) ||
+      userId <= 0 ||
+      !Number.isInteger(tenantId) ||
+      tenantId <= 0 ||
+      !(ONBOARDING_CHECKLIST_STEPS as readonly string[]).includes(step)
+    ) {
+      return;
+    }
+
+    const path = `$.checklist.${step}`;
+    const rows: Array<{ done: unknown }> = await this.db.query(
+      'SELECT JSON_EXTRACT(onboarding_tours, ?) AS done FROM user_settings WHERE user_id = ? AND tenant_id = ? LIMIT 1',
+      [path, userId, tenantId],
+    );
+
+    if (rows.length > 0 && isRecordedStamp(rows[0].done)) {
+      return;
+    }
+
+    if (rows.length === 0) {
+      // Rare : action réalisée avant la première lecture des préférences.
+      await this.tenantContext.run(tenantId, () =>
+        this.userSettings.findByUser(userId, tenantId),
+      );
+    }
+
+    await this.db.query(
+      `UPDATE user_settings
+          SET onboarding_tours = JSON_MERGE_PATCH(
+                CASE
+                  WHEN onboarding_tours IS NOT NULL AND JSON_TYPE(onboarding_tours) = 'OBJECT'
+                    THEN onboarding_tours
+                  ELSE JSON_OBJECT('seen', JSON_OBJECT(), 'disabled', false)
+                END,
+                JSON_OBJECT('checklist', JSON_OBJECT(?, ?))
+              )
+        WHERE user_id = ? AND tenant_id = ?
+          AND (JSON_EXTRACT(onboarding_tours, ?) IS NULL OR JSON_TYPE(JSON_EXTRACT(onboarding_tours, ?)) = 'NULL')`,
+      [step, new Date().toISOString(), userId, tenantId, path, path],
+    );
+  }
+
+  private async readDoneSteps(
+    userId: number,
+    tenantId?: number,
+  ): Promise<Set<OnboardingChecklistStepId>> {
+    const done = new Set<OnboardingChecklistStepId>();
+    if (!Number.isInteger(userId) || userId <= 0) return done;
+
+    const resolvedTenantId =
+      tenantId && Number.isInteger(tenantId) && tenantId > 0
+        ? tenantId
+        : hasActiveTenant()
+          ? getCurrentTenantId()
+          : undefined;
+
+    const rows: Array<{ onboarding_tours: unknown }> = resolvedTenantId
+      ? await this.db.query(
+          'SELECT onboarding_tours FROM user_settings WHERE user_id = ? AND tenant_id = ? LIMIT 1',
+          [userId, resolvedTenantId],
+        )
+      : await this.db.query(
+          'SELECT onboarding_tours FROM user_settings WHERE user_id = ? LIMIT 1',
+          [userId],
+        );
+
+    const checklist = parseJson(rows[0]?.onboarding_tours)?.checklist;
+    if (!checklist || typeof checklist !== 'object') return done;
+
+    for (const step of ONBOARDING_CHECKLIST_STEPS) {
+      if (typeof checklist[step] === 'string' && checklist[step]) {
+        done.add(step);
+      }
+    }
+    return done;
   }
 }

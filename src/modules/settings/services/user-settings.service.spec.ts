@@ -161,5 +161,24 @@ describe('UserSettingsService', () => {
       } as any);
       expect(reset.onboarding_tours?.skipped).toBeUndefined();
     });
+
+    it('conserve les étapes Premiers pas lors des mises à jour normales et les efface au reset', async () => {
+      const existing = {
+        seen: { welcome: '1@x' },
+        checklist: { client: '2026-11-30T10:00:00.000Z', ai: '2026-11-30T10:05:00.000Z' },
+      };
+      const updated = await withTours(existing).update(42, {
+        onboarding_tours: {
+          seen: { 'page:dossiers': '1@y' },
+          checklist: { dossier: 'spoofed' },
+        },
+      } as any);
+      expect(updated.onboarding_tours?.checklist).toEqual(existing.checklist);
+
+      const reset = await withTours(existing).update(42, {
+        onboarding_tours: { seen: {}, reset: true },
+      } as any);
+      expect(reset.onboarding_tours?.checklist).toBeUndefined();
+    });
   });
 });

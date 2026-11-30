@@ -1,26 +1,27 @@
 import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
+import {
+  ONBOARDING_CHECKLIST_STEPS,
+  OnboardingChecklistStepId,
+} from 'src/modules/settings/entities/user-settings.entity';
 
 const num = (value: unknown) => Number(value ?? 0) || 0;
 
-/** Étapes « Premiers pas » : table dont une ligne du cabinet suffit à cocher l'étape. */
-const CHECKLIST_TABLES: { id: string; sql: string }[] = [
-  { id: 'client', sql: 'SELECT DISTINCT tenant_id FROM customer WHERE deleted_at IS NULL' },
-  { id: 'dossier', sql: 'SELECT DISTINCT tenant_id FROM dossiers WHERE deleted_at IS NULL' },
-  { id: 'audience', sql: 'SELECT DISTINCT tenant_id FROM audiences WHERE deleted_at IS NULL' },
-  { id: 'document', sql: 'SELECT DISTINCT tenant_id FROM document_customer WHERE deleted_at IS NULL' },
-  { id: 'facture', sql: 'SELECT DISTINCT tenant_id FROM factures WHERE deleted_at IS NULL' },
-  { id: 'ai', sql: 'SELECT DISTINCT tenant_id FROM ai_request_log' },
-  {
-    id: 'team',
-    sql: 'SELECT tenant_id FROM `user` WHERE deleted_at IS NULL AND customer_id IS NULL GROUP BY tenant_id HAVING COUNT(*) > 1',
-  },
-];
+function parseJson(value: unknown): any {
+  if (!value) return null;
+  if (typeof value === 'object') return value;
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Prise en main vue de la plateforme : réussite de chaque visite guidée, étape
- * où l'on abandonne, et avancement des cabinets (accueil vu, Premiers pas).
+ * où l'on abandonne, et avancement des cabinets (accueil vu, Premiers pas
+ * réellement accomplis par les membres du cabinet depuis l'activation).
  */
 @Injectable()
 export class PlatformOnboardingService {
@@ -30,7 +31,7 @@ export class PlatformOnboardingService {
     const days = Math.min(Math.max(Number(daysRaw) || 90, 1), 730);
     const since = `created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)`;
 
-    const [tours, abandons, cabinets, members, events, ...checklist] = await Promise.all([
+    const [tours, abandons, cabinets, members, events, checklistRows] = await Promise.all([
       this.db.query(
         `SELECT tour_id, COUNT(*) plays, SUM(outcome = 'completed') completed, SUM(outcome = 'abandoned') abandoned,
                 SUM(\`trigger\` = 'replay') replays, COUNT(DISTINCT tenant_id, user_id) users
@@ -53,7 +54,13 @@ export class PlatformOnboardingService {
         `SELECT tenant_id, SUM(outcome = 'completed') completed, SUM(outcome = 'abandoned') abandoned, MAX(created_at) last_at
            FROM onboarding_tour_events WHERE ${since} GROUP BY tenant_id`,
       ),
-      ...CHECKLIST_TABLES.map((step) => this.db.query(step.sql)),
+      this.db.query(
+        `SELECT u.tenant_id, s.onboarding_tours
+           FROM \`user\` u
+           JOIN user_settings s ON s.user_id = u.id
+          WHERE u.deleted_at IS NULL AND u.customer_id IS NULL
+            AND JSON_EXTRACT(s.onboarding_tours, '$.checklist') IS NOT NULL`,
+      ),
     ]);
 
     const stepsByTour = new Map<string, { step: number; count: number }[]>();
@@ -65,14 +72,26 @@ export class PlatformOnboardingService {
 
     const memberStats = new Map<number, any>(members.map((row: any) => [num(row.tenant_id), row]));
     const eventStats = new Map<number, any>(events.map((row: any) => [num(row.tenant_id), row]));
-    const done = CHECKLIST_TABLES.map((step, index) => ({
-      id: step.id,
-      tenants: new Set<number>((checklist[index] as any[]).map((row) => num(row.tenant_id))),
-    }));
+    const checklistByTenant = new Map<number, Set<OnboardingChecklistStepId>>();
+    for (const row of checklistRows as Array<{ tenant_id: unknown; onboarding_tours: unknown }>) {
+      const tenantId = num(row.tenant_id);
+      const checklist = parseJson(row.onboarding_tours)?.checklist;
+      if (!tenantId || !checklist || typeof checklist !== 'object') continue;
+      let done = checklistByTenant.get(tenantId);
+      if (!done) {
+        done = new Set();
+        checklistByTenant.set(tenantId, done);
+      }
+      for (const step of ONBOARDING_CHECKLIST_STEPS) {
+        if (typeof checklist[step] === 'string' && checklist[step]) {
+          done.add(step);
+        }
+      }
+    }
 
     return {
       days,
-      checklist_steps: CHECKLIST_TABLES.map((step) => step.id),
+      checklist_steps: [...ONBOARDING_CHECKLIST_STEPS],
       tours: tours.map((row: any) => {
         const plays = num(row.plays);
         return {
@@ -91,6 +110,7 @@ export class PlatformOnboardingService {
         const memberRow = memberStats.get(id);
         const eventRow = eventStats.get(id);
         const last = eventRow?.last_at ? new Date(eventRow.last_at) : null;
+        const done = checklistByTenant.get(id);
         return {
           id,
           name: row.name,
@@ -100,7 +120,7 @@ export class PlatformOnboardingService {
           completed: num(eventRow?.completed),
           abandoned: num(eventRow?.abandoned),
           last_activity_at: last && !Number.isNaN(last.getTime()) ? last.toISOString() : null,
-          checklist_done: done.filter((step) => step.tenants.has(id)).map((step) => step.id),
+          checklist_done: ONBOARDING_CHECKLIST_STEPS.filter((step) => done?.has(step)),
         };
       }),
     };
