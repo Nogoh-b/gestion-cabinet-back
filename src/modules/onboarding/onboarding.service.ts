@@ -9,6 +9,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { JwtService } from '@nestjs/jwt';
+import { OnEvent } from '@nestjs/event-emitter';
 
 import { Cabinet, CabinetPlan } from '../cabinet/entities/cabinet.entity';
 import { Branch } from '../agencies/branch/entities/branch.entity';
@@ -102,6 +103,41 @@ export class OnboardingService {
     }
   }
 
+  /**
+   * Cabinet activé pour la première fois (référentiels copiés) : e-mail de
+   * bienvenue, en arrière-plan. Ne lève jamais d'erreur.
+   */
+  @OnEvent('cabinet.provisioned', { async: true })
+  async onCabinetProvisioned(payload: { cabinetId: number }): Promise<void> {
+    try {
+      const cabinet = await this.cabinetRepo.findOne({
+        where: { id: payload.cabinetId },
+      });
+      if (!cabinet) return;
+      const admin = await this.tenantContext.run(cabinet.id, () =>
+        this.userRepo.findOne({
+          where: { role: UserRole.ADMIN },
+          order: { id: 'ASC' },
+        }),
+      );
+      if (!admin?.email) return;
+      await this.tenantContext.run(cabinet.id, () =>
+        this.sendTenantWelcome(admin.email, {
+          firstName: admin.first_name,
+          cabinetName: cabinet.name,
+          appName: 'KabySoft',
+          loginUrl: this.cabinetService.getCabinetUrl(cabinet),
+          tenantCode: cabinet.code,
+          brandColor: '#1d4ed8',
+        }),
+      );
+    } catch (err) {
+      this.logger.warn(
+        `[Onboarding] Bienvenue cabinet #${payload?.cabinetId} non envoyée : ${(err as Error)?.message}`,
+      );
+    }
+  }
+
   async register(dto: OnboardingDto) {
     // ── 0. Vérifier unicité email ─────────────────────────────────────────
     const existing = await this.userRepo.findOne({
@@ -147,6 +183,9 @@ export class OnboardingService {
         : null,
     });
     await this.cabinetService.applyPlatformAppearanceDefaults(cabinet);
+    // Référentiels copiés à l'activation (après paiement), pas à l'inscription.
+    // Posé sur l'instance : `create()` ignore les propriétés sans colonne.
+    cabinet.deferReferenceSeed = true;
     await this.cabinetRepo.save(cabinet);
     this.logger.log(
       `[Onboarding] Cabinet créé — id=${cabinet.id} code="${cabinet.code}" plan="${planCode}" plan_id=${selectedPlan.id}`,
@@ -260,15 +299,9 @@ export class OnboardingService {
           // ── 4. URL d'accès ───────────────────────────────────────────────
           const tenant_url = this.cabinetService.getCabinetUrl(cabinet);
 
-          // ── 4b. Email de bienvenue au cabinet (ne bloque jamais l'onboarding) ──
-          await this.sendTenantWelcome(savedUser.email, {
-            firstName: savedUser.first_name,
-            cabinetName: cabinet.name,
-            appName: 'KabySoft',
-            loginUrl: tenant_url,
-            tenantCode: cabinet.code,
-            brandColor: '#1d4ed8',
-          });
+          // L'e-mail de bienvenue n'est plus envoyé ici : il part à l'activation
+          // du cabinet (événement `cabinet.provisioned`), donc jamais avant un
+          // paiement confirmé et sans bloquer cette réponse.
 
           // ── 5. Retour — valeur propagée via la Promise de run() ──────────
           return {

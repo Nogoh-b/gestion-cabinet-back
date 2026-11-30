@@ -27,6 +27,11 @@ import {
   ReferenceTenantBinding,
 } from './entities/reference-data.entity';
 import { Cabinet } from '../cabinet/entities/cabinet.entity';
+import { Employee } from '../agencies/employee/entities/employee.entity';
+import { User } from '../iam/user/entities/user.entity';
+import { UserRole as UserRoleEntity } from '../iam/user-role/entities/user-role.entity';
+import { UserRoleAssignment } from '../iam/user-role-assignment/entities/user-role-assignment.entity';
+import { UserRole as BuiltinUserRole } from 'src/core/enums/user-role.enum';
 import { initializeNewCabinetWorkflow } from '../case-workflow/new-cabinet-workflow';
 
 export const STANDARD_PROFILE_ID = '8e895d44-7ed0-4e54-8798-000000000001';
@@ -624,15 +629,27 @@ export class ReferenceDataService implements OnApplicationBootstrap {
     if (!ids.length) throw new BadRequestException('Aucun cabinet en échec.');
     return this.preview(run.revision_id, ids, adminId);
   }
+  /**
+   * Initialise les référentiels, le parcours dossier, le groupe de discussion
+   * par défaut et les rattachements administrateurs d'un cabinet.
+   * Retourne `true` si l'initialisation vient d'être effectuée, `false` si le
+   * cabinet était déjà initialisé (idempotent, protégé par verrou ligne).
+   */
   async initializeCabinet(
     cabinetId: number,
     profileId?: string,
     manager?: EntityManager,
-  ) {
-    const operation = async (em: EntityManager) => {
+  ): Promise<boolean> {
+    const operation = async (em: EntityManager): Promise<boolean> => {
       await this.ensureStandard(em);
+      // Sérialise d'éventuelles activations concurrentes (retour navigateur + webhook).
+      const lockedCabinet = await em.findOne(Cabinet, {
+        where: { id: cabinetId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!lockedCabinet) return false;
       if (await em.findOneBy(ReferenceTenantBinding, { cabinet_id: cabinetId }))
-        return;
+        return false;
       const profile = profileId
         ? await em.findOneByOrFail(ReferenceProfile, {
             id: profileId,
@@ -652,6 +669,7 @@ export class ReferenceDataService implements OnApplicationBootstrap {
         cabinetId,
         revision.content,
         em,
+        true,
       );
       const changes = this.adapter.changes(revision.content, snapshot);
       // A new cabinet has only database defaults; these may be replaced safely.
@@ -664,6 +682,7 @@ export class ReferenceDataService implements OnApplicationBootstrap {
           .filter((c) => c.action === 'conflict')
           .map((c) => itemId(c.item)),
         em,
+        { snapshot, live: changes, profileId: profile.id },
       );
       // After the profile: a "Parcours dossier" item it carries wins.
       await initializeNewCabinetWorkflow(em, cabinetId);
@@ -674,17 +693,72 @@ export class ReferenceDataService implements OnApplicationBootstrap {
           name: cabinet.default_chat_group_name,
           isGroup: true,
         }))
-      )
+      ) {
+        const existingEmployees = await em.find(Employee, {
+          where: { tenant_id: cabinetId },
+          select: ['id'],
+        });
         await em.save(ChatConversation, {
           tenant_id: cabinetId,
           name: cabinet.default_chat_group_name,
           isGroup: true,
           type: ConversationType.GLOBAL,
-          participants: [],
+          participants: existingEmployees,
         });
+      }
+      // Rattachement du rôle `admin` aux comptes administrateurs créés avant le
+      // seeding (cas du seeding différé jusqu'à confirmation du paiement).
+      const adminRole = await em.findOneBy(UserRoleEntity, {
+        tenant_id: cabinetId,
+        code: 'admin',
+      });
+      if (adminRole) {
+        const adminUsers = await em.find(User, {
+          where: { tenant_id: cabinetId, role: BuiltinUserRole.ADMIN },
+          select: ['id'],
+        });
+        if (adminUsers.length > 0) {
+          await em
+            .createQueryBuilder()
+            .insert()
+            .into(UserRoleAssignment)
+            .values(
+              adminUsers.map((user) => ({
+                tenant_id: cabinetId,
+                user_id: user.id,
+                role_id: adminRole.id,
+                status: 1,
+              })),
+            )
+            .orIgnore()
+            .execute();
+        }
+      }
+      return true;
     };
     return this.tenant.run(cabinetId, () =>
       manager ? operation(manager) : this.db.transaction(operation),
+    );
+  }
+  /**
+   * Seeding différé d'un cabinet créé avec `deferReferenceSeed` : n'agit que si
+   * le cabinet n'a encore AUCUN rôle ni rattachement de référentiel, afin de ne
+   * jamais écraser la configuration d'un cabinet existant.
+   * Retourne `true` uniquement lors de la toute première initialisation.
+   */
+  async provisionDeferredCabinet(cabinetId: number): Promise<boolean> {
+    if (await this.db.manager.findOneBy(ReferenceTenantBinding, { cabinet_id: cabinetId }))
+      return false;
+    const rows: Array<{ n: string | number }> = await this.db.query(
+      'SELECT COUNT(*) AS n FROM user_role WHERE tenant_id = ?',
+      [cabinetId],
+    );
+    if (Number(rows?.[0]?.n ?? 0) > 0) return false;
+    const cabinet = await this.db.manager.findOneBy(Cabinet, { id: cabinetId });
+    if (!cabinet) return false;
+    return this.initializeCabinet(
+      cabinetId,
+      cabinet.reference_profile_id ?? undefined,
     );
   }
   async initialSettings(cabinetId: number) {

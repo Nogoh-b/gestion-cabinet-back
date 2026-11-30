@@ -96,6 +96,13 @@ export class Cabinet {
   })
   reference_profile_id: string | null;
 
+  /**
+   * Propriété transitoire (non persistée, aucune colonne) : à l'insertion, le
+   * subscriber ne copie pas les référentiels. Le seeding est alors effectué à
+   * l'activation du cabinet (paiement confirmé ou plan sans paiement requis).
+   */
+  deferReferenceSeed?: boolean;
+
   @Column({ length: 150, default: 'Cabinet - Tous les collaborateurs' })
   @BusinessColumn({
     label: 'Groupe de discussion',

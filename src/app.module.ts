@@ -126,6 +126,10 @@ dotenv.config();
           host: config.get<string>('SMTP_HOST'),
           port: config.get<number>('SMTP_PORT', 465),
           secure: config.get<string>('SMTP_SECURE', 'true') === 'true',
+          // Sans timeout, un serveur SMTP lent bloque l'appelant 30 à 120 s.
+          connectionTimeout: Number(config.get('SMTP_CONNECTION_TIMEOUT_MS') ?? 10000),
+          greetingTimeout: Number(config.get('SMTP_GREETING_TIMEOUT_MS') ?? 10000),
+          socketTimeout: Number(config.get('SMTP_SOCKET_TIMEOUT_MS') ?? 20000),
           auth: {
             user: config.get<string>('SMTP_USER'),
             pass: config.get<string>('SMTP_PASSWORD'),

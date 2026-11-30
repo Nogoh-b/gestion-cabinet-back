@@ -19,6 +19,7 @@ import {
   restoreLogoFile,
   writeLogoFile,
 } from './cabinet-logo.util';
+import { buildCabinetUrl } from './cabinet-url.util';
 import { CreateCabinetDto } from './dto/create-cabinet.dto';
 import { PlatformSetting } from '../platform/entities/platform-setting.entity';
 import {
@@ -344,11 +345,7 @@ export class CabinetService implements OnModuleInit {
 
   /** Retourne l'URL d'accès selon le mode de routing configuré */
   getCabinetUrl(cabinet: Cabinet): string {
-    const base = process.env.BASE_DOMAIN ?? 'localhost:3000';
-    if (cabinet.routing_mode === 'subdomain') {
-      return `https://${cabinet.code}.${base}`;
-    }
-    return `https://${base}/t/${cabinet.code}`;
+    return buildCabinetUrl(cabinet);
   }
 
   private trialEnd(days: number): Date {

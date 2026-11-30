@@ -90,14 +90,14 @@ export interface PublicPaymentMethod {
  */
 export function frontendPublicUrl(): string {
   const candidate =
-    process.env.APP_FRONTEND_URL ||
-    process.env.FRONTEND_URL ||
+    process.env.APP_FRONTEND_URL?.trim() ||
+    process.env.FRONTEND_URL?.trim() ||
     String(process.env.CORS_ORIGINS ?? '')
       .split(',')
       .map((o) => o.trim())
       .find((o) => /^https?:\/\//.test(o)) ||
     '';
-  return candidate.trim().replace(/\/+$/, '');
+  return candidate.replace(/\/+$/, '');
 }
 
 export function apiPublicUrl(): string {

@@ -49,6 +49,12 @@ export class CabinetSubscriber extends BaseEntitySubscriber<Cabinet> {
     entity: Cabinet,
     event: InsertEvent<Cabinet>,
   ): Promise<void> {
+    if (entity.deferReferenceSeed) {
+      this.logger.log(
+        `⏳ Cabinet #${entity.id} créé — seed différé jusqu'à l'activation`,
+      );
+      return;
+    }
     this.logger.log(`🚀 Cabinet #${entity.id} créé — lancement du seed…`);
     await this.tenantSeeder.seedForNewCabinet(entity.id, entity.reference_profile_id ?? undefined, event.manager);
     this.logger.log(`✅ Seed terminé pour cabinet #${entity.id}`);

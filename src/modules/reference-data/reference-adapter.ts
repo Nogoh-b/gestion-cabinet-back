@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { DataSource, EntityManager } from 'typeorm';
 import { ReferenceRegistry, RESERVED_PERMISSIONS } from './reference-registry';
 import {
@@ -28,6 +29,23 @@ export interface ReferenceSnapshot {
   cabinet: Cabinet;
   binding: ReferenceTenantBinding | null;
 }
+
+const NON_BATCHABLE_CREATE_KINDS = new Set([
+  'currencies',
+  'settings',
+  'roles',
+  'document_types',
+  'procedure_types',
+]);
+const WRITE_CHUNK_SIZE = 100;
+const ROLE_PERMISSION_CHUNK_SIZE = 200;
+
+export interface ApplyPrecomputedContext {
+  snapshot: ReferenceSnapshot;
+  live?: ReferenceChange[];
+  profileId?: string;
+}
+
 @Injectable()
 export class ReferenceAdapter {
   constructor(
@@ -354,11 +372,15 @@ export class ReferenceAdapter {
     changes: ReferenceChange[],
     overrides: string[],
     em: EntityManager,
+    precomputed?: ApplyPrecomputedContext,
   ): Promise<Record<string, number>> {
-    const snapshot = await this.snapshot(cabinetId, items, em, true),
-      live = this.changes(items, snapshot);
+    const snapshot =
+        precomputed?.snapshot ??
+        (await this.snapshot(cabinetId, items, em, true)),
+      live = precomputed?.live ?? this.changes(items, snapshot);
+    const liveById = new Map(live.map((c) => [itemId(c.item), c]));
     for (const change of changes) {
-      const current = live.find((c) => itemId(c.item) === itemId(change.item));
+      const current = liveById.get(itemId(change.item));
       if (!current || current.fingerprint !== change.fingerprint)
         throw new BadRequestException(
           'Aperçu périmé : ' +
@@ -367,13 +389,67 @@ export class ReferenceAdapter {
         );
     }
     this.validateOverrides(live, overrides);
+    const overrideSet = new Set(overrides);
     const result = { created: 0, updated: 0, preserved: 0, unchanged: 0 };
     const currencies: any[] = [];
+    const pendingSettings: Record<string, any> = {};
+    const provenancesToInsert: Array<Record<string, any>> = [];
+    const provenancesToUpdate: ReferenceProvenance[] = [];
+    const queueProvenance = (
+      item: ReferenceItem,
+      source: ReferenceProvenance | undefined,
+      localRow: any,
+    ) => {
+      const payload = {
+        cabinet_id: cabinetId,
+        kind: item.kind,
+        item_key: item.key,
+        local_id: localRow?.id != null ? String(localRow.id) : null,
+        revision_id: revisionId,
+        applied: item,
+      };
+      if (source) {
+        provenancesToUpdate.push(
+          em.create(ReferenceProvenance, { id: source.id, ...payload }),
+        );
+      } else {
+        provenancesToInsert.push({ id: randomUUID(), ...payload });
+      }
+    };
+
+    type PendingCreate = {
+      id: string;
+      item: ReferenceItem;
+      source: ReferenceProvenance | undefined;
+      values: Record<string, any>;
+    };
+    let pendingCreateKind: string | null = null;
+    let pendingCreates: PendingCreate[] = [];
+    let pendingCreateIds = new Set<string>();
+
+    const flushPendingCreates = async () => {
+      if (!pendingCreateKind || pendingCreates.length === 0) return;
+      const meta = this.registry.metadata(pendingCreateKind);
+      const repo = em.getRepository(meta.target);
+      const entities = pendingCreates.map((entry) => repo.create(entry.values));
+      const savedRows = await repo.save(entities, { chunk: WRITE_CHUNK_SIZE });
+      for (let i = 0; i < pendingCreates.length; i++) {
+        const entry = pendingCreates[i];
+        const savedRow = savedRows[i];
+        snapshot.local.set(entry.id, savedRow);
+        result.created++;
+        queueProvenance(entry.item, entry.source, savedRow);
+      }
+      pendingCreateKind = null;
+      pendingCreates = [];
+      pendingCreateIds = new Set<string>();
+    };
+
     for (const change of live) {
       const item = change.item,
         id = itemId(item),
         source = snapshot.provenance.get(id);
-      const preserve = change.action === 'conflict' && !overrides.includes(id);
+      const preserve = change.action === 'conflict' && !overrideSet.has(id);
       if (preserve) {
         result.preserved++;
         if (item.kind === 'currencies' && change.before)
@@ -388,47 +464,122 @@ export class ReferenceAdapter {
         if (change.action === 'create') result.created++;
         else if (change.action !== 'unchanged') result.updated++;
         else result.unchanged++;
-      } else {
-        let row = snapshot.local.get(id),
-          relink = false;
-        if (row)
-          for (const [field, link] of Object.entries(item.links)) {
-            if (
-              String(row[field]) !==
-              String(snapshot.local.get(itemId(link))?.id)
-            )
-              relink = true;
+        queueProvenance(item, source, snapshot.local.get(id));
+        continue;
+      }
+      if (item.kind === 'settings') {
+        await flushPendingCreates();
+        const row = snapshot.local.get(id);
+        if (change.action === 'unchanged') {
+          result.unchanged++;
+        } else {
+          if (
+            Object.hasOwn(item.values, 'default_chat_group_name') &&
+            row?.default_chat_group_name !== item.values.default_chat_group_name
+          ) {
+            const group = await em.findOneBy(Conversation, {
+              tenant_id: cabinetId,
+              isGroup: true,
+              name: row?.default_chat_group_name,
+            });
+            if (group)
+              await em.update(
+                Conversation,
+                { id: group.id, tenant_id: cabinetId },
+                { name: item.values.default_chat_group_name },
+              );
           }
-        if (change.action === 'unchanged' && !relink) result.unchanged++;
-        else {
-          if (!item.active && row)
-            await this.assertCanDisable(item, row, cabinetId, em);
-          row = await this.write(
-            item,
-            row,
-            snapshot.local,
-            cabinetId,
-            revisionId,
-            em,
-          );
-          snapshot.local.set(id, row);
+          Object.assign(pendingSettings, item.values);
+          snapshot.local.set(id, { id: cabinetId, ...item.values });
           if (change.action === 'create') result.created++;
           else result.updated++;
         }
+        queueProvenance(item, source, snapshot.local.get(id));
+        continue;
       }
-      const localRow = snapshot.local.get(id);
-      await em.save(
-        ReferenceProvenance,
-        em.create(ReferenceProvenance, {
-          ...(source ? { id: source.id } : {}),
-          cabinet_id: cabinetId,
-          kind: item.kind,
-          item_key: item.key,
-          local_id: localRow?.id != null ? String(localRow.id) : null,
-          revision_id: revisionId,
-          applied: item,
-        }),
+
+      if (
+        pendingCreateIds.size > 0 &&
+        (Object.values(item.links).some((link) =>
+          pendingCreateIds.has(itemId(link)),
+        ) ||
+          (item.kind === 'roles' && pendingCreateKind === 'permissions') ||
+          (item.kind === 'document_types' &&
+            pendingCreateKind === 'document_categories'))
+      ) {
+        await flushPendingCreates();
+      }
+
+      let row = snapshot.local.get(id),
+        relink = false;
+      if (row)
+        for (const [field, link] of Object.entries(item.links)) {
+          if (
+            String(row[field]) !==
+            String(snapshot.local.get(itemId(link))?.id)
+          )
+            relink = true;
+        }
+      if (change.action === 'unchanged' && !relink) {
+        result.unchanged++;
+        queueProvenance(item, source, row);
+        continue;
+      }
+
+      const canBatchCreate =
+        change.action === 'create' &&
+        !row &&
+        item.active &&
+        !NON_BATCHABLE_CREATE_KINDS.has(item.kind);
+      if (canBatchCreate) {
+        if (pendingCreateKind && pendingCreateKind !== item.kind) {
+          await flushPendingCreates();
+        }
+        const values = this.buildEntityValues(
+          item,
+          null,
+          snapshot.local,
+          cabinetId,
+        );
+        pendingCreateKind = item.kind;
+        pendingCreates.push({ id, item, source, values });
+        pendingCreateIds.add(id);
+        continue;
+      }
+
+      await flushPendingCreates();
+      if (!item.active && row)
+        await this.assertCanDisable(item, row, cabinetId, em);
+      row = await this.write(
+        item,
+        row,
+        snapshot.local,
+        cabinetId,
+        revisionId,
+        em,
       );
+      snapshot.local.set(id, row);
+      if (change.action === 'create') result.created++;
+      else result.updated++;
+      queueProvenance(item, source, row);
+    }
+
+    await flushPendingCreates();
+    if (Object.keys(pendingSettings).length > 0) {
+      await em.getRepository(Cabinet).update(cabinetId, pendingSettings);
+    }
+    for (let i = 0; i < provenancesToInsert.length; i += WRITE_CHUNK_SIZE) {
+      await em
+        .createQueryBuilder()
+        .insert()
+        .into(ReferenceProvenance)
+        .values(provenancesToInsert.slice(i, i + WRITE_CHUNK_SIZE))
+        .execute();
+    }
+    if (provenancesToUpdate.length > 0) {
+      await em.save(ReferenceProvenance, provenancesToUpdate, {
+        chunk: WRITE_CHUNK_SIZE,
+      });
     }
     // Preserve local currencies not covered by this revision.
     for (const currency of snapshot.binding?.currencies ?? [])
@@ -436,11 +587,13 @@ export class ReferenceAdapter {
         !items.some((i) => i.kind === 'currencies' && i.key === currency.code)
       )
         currencies.push(currency);
+    const profileId =
+      precomputed?.profileId ??
+      (await em.findOneByOrFail(ReferenceRevision, { id: revisionId }))
+        .profile_id;
     await em.save(ReferenceTenantBinding, {
       cabinet_id: cabinetId,
-      profile_id: (
-        await em.findOneByOrFail(ReferenceRevision, { id: revisionId })
-      ).profile_id,
+      profile_id: profileId,
       revision_id: revisionId,
       currencies,
     });
@@ -476,6 +629,53 @@ export class ReferenceAdapter {
           'Réaffectez les utilisateurs avant de désactiver ' + item.key,
         );
     }
+  }
+  private buildEntityValues(
+    item: ReferenceItem,
+    row: any,
+    local: Map<string, any>,
+    cabinetId: number,
+  ): Record<string, any> {
+    const meta = this.registry.metadata(item.kind);
+    const columns = new Set(meta.columns.map((c) => c.propertyName));
+    const values: any = { ...item.values, tenant_id: cabinetId };
+    delete values.permissions;
+    if (item.kind === 'document_types')
+      values.categories = (item.values.categories ?? []).map((key: string) => {
+        const category = local.get('document_categories/' + key);
+        if (
+          !category ||
+          category.deleted_at ||
+          (item.active && category.status === 0)
+        )
+          throw new BadRequestException('Catégorie absente : ' + key);
+        return category;
+      });
+    for (const field of Object.keys(this.registry.relationFields(item.kind)))
+      if (!item.links[field]) values[field] = null;
+    for (const [field, link] of Object.entries(item.links)) {
+      const target = local.get(itemId(link));
+      if (
+        !target ||
+        target.deleted_at ||
+        (item.active &&
+          (target.status === 0 ||
+            target.is_active === false ||
+            target.is_active === 0 ||
+            target.isActive === false))
+      )
+        throw new BadRequestException(
+          'Dépendance indisponible : ' + itemId(link),
+        );
+      values[field] = target.id;
+    }
+    if (columns.has('is_active')) values.is_active = item.active;
+    if (columns.has('isActive')) values.isActive = item.active;
+    if (columns.has('status')) values.status = item.active ? 1 : 0;
+    if (row?.deleted_at && item.active) values.deleted_at = null;
+    if (!row && columns.has('version') && values.version === undefined)
+      values.version = 1;
+    return values;
   }
   private async write(
     item: ReferenceItem,
@@ -535,41 +735,8 @@ export class ReferenceAdapter {
       await repo.softDelete(row.id);
       return { ...row, deleted_at: new Date() };
     }
-    const values: any = { ...item.values, tenant_id: cabinetId };
-    delete values.permissions;
-    if (item.kind === 'document_types')
-      values.categories = (item.values.categories ?? []).map((key: string) => {
-        const category = local.get('document_categories/' + key);
-        if (
-          !category ||
-          category.deleted_at ||
-          (item.active && category.status === 0)
-        )
-          throw new BadRequestException('Catégorie absente : ' + key);
-        return category;
-      });
-    for (const field of Object.keys(this.registry.relationFields(item.kind)))
-      if (!item.links[field]) values[field] = null;
-    for (const [field, link] of Object.entries(item.links)) {
-      const target = local.get(itemId(link));
-      if (
-        !target ||
-        target.deleted_at ||
-        (item.active &&
-          (target.status === 0 ||
-            target.is_active === false ||
-            target.is_active === 0 ||
-            target.isActive === false))
-      )
-        throw new BadRequestException(
-          'Dépendance indisponible : ' + itemId(link),
-        );
-      values[field] = target.id;
-    }
-    if (columns.has('is_active')) values.is_active = item.active;
-    if (columns.has('isActive')) values.isActive = item.active;
-    if (columns.has('status')) values.status = item.active ? 1 : 0;
-    if (row?.deleted_at && item.active) values.deleted_at = null;
+    const hadExistingRow = !!row;
+    const values = this.buildEntityValues(item, row, local, cabinetId);
     if (
       row &&
       item.active &&
@@ -614,15 +781,24 @@ export class ReferenceAdapter {
       repo.create({ ...row, ...values, ...(row ? { id: row.id } : {}) }),
     );
     if (item.kind === 'roles') {
-      await em
-        .getRepository(RolePermission)
-        .createQueryBuilder()
-        .delete()
-        .where('tenant_id=:tenant AND role_id=:role', {
-          tenant: cabinetId,
-          role: saved.id,
-        })
-        .execute();
+      if (hadExistingRow) {
+        await em
+          .getRepository(RolePermission)
+          .createQueryBuilder()
+          .delete()
+          .where('tenant_id=:tenant AND role_id=:role', {
+            tenant: cabinetId,
+            role: saved.id,
+          })
+          .execute();
+      }
+      const seenPermissionIds = new Set<number>();
+      const rolePermRows: Array<{
+        tenant_id: number;
+        role_id: number;
+        permission_id: number;
+        status: number;
+      }> = [];
       for (const code of item.values.permissions ?? []) {
         const permission = local.get('permissions/' + code);
         if (
@@ -632,12 +808,26 @@ export class ReferenceAdapter {
           RESERVED_PERMISSIONS.includes(code)
         )
           throw new BadRequestException('Permission indisponible : ' + code);
-        await em.save(RolePermission, {
+        if (seenPermissionIds.has(permission.id)) continue;
+        seenPermissionIds.add(permission.id);
+        rolePermRows.push({
           tenant_id: cabinetId,
           role_id: saved.id,
           permission_id: permission.id,
           status: 1,
         });
+      }
+      for (
+        let i = 0;
+        i < rolePermRows.length;
+        i += ROLE_PERMISSION_CHUNK_SIZE
+      ) {
+        await em
+          .createQueryBuilder()
+          .insert()
+          .into(RolePermission)
+          .values(rolePermRows.slice(i, i + ROLE_PERMISSION_CHUNK_SIZE))
+          .execute();
       }
     }
     return saved;

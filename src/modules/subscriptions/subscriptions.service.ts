@@ -18,6 +18,7 @@ import {
   CabinetSuspensionReason,
 } from '../cabinet/entities/cabinet.entity';
 import { Plan } from '../plans/entities/plan.entity';
+import { ReferenceDataService } from '../reference-data/reference-data.service';
 import {
   PaymentCustomer,
   PaymentGatewayService,
@@ -112,6 +113,7 @@ export class SubscriptionsService {
     @InjectDataSource() private readonly dataSource: DataSource,
     private readonly aiCredits: AiCreditsService,
     @Optional() private readonly appEvents?: EventEmitter2,
+    @Optional() private readonly references?: ReferenceDataService,
   ) {}
 
   /** Une période exige un paiement amont si elle est payante et hors essai. */
@@ -1535,6 +1537,25 @@ export class SubscriptionsService {
     }
     await this.cabinetRepo.save(cabinet);
     this.appEvents?.emit('ai.config.changed', { tenantId: cabinetId });
+    await this.provisionIfDeferred(cabinetId, cabinet);
+  }
+
+  /**
+   * Cabinet créé avec seeding différé (onboarding) : copie les référentiels dès
+   * que le cabinet devient utilisable (paiement confirmé, essai ou plan gratuit).
+   * No-op pour tout cabinet déjà initialisé. Les erreurs remontent afin que la
+   * passerelle puisse rejouer la notification de paiement.
+   */
+  private async provisionIfDeferred(
+    cabinetId: number,
+    cabinet: Cabinet,
+  ): Promise<void> {
+    if (!this.references || cabinet.status === 'suspended') return;
+    const provisioned = await this.references.provisionDeferredCabinet(cabinetId);
+    if (provisioned) {
+      this.logger.log(`[Subscriptions] Cabinet #${cabinetId} initialisé à l'activation`);
+      this.appEvents?.emit('cabinet.provisioned', { cabinetId });
+    }
   }
 
   private async suspendCabinet(

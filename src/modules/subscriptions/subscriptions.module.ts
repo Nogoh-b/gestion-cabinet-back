@@ -24,10 +24,12 @@ import { BillingNotifierService } from './billing/billing-notifier.service';
 import { Coupon, CouponRedemption } from './coupons/coupon.entity';
 import { CouponsService } from './coupons/coupons.service';
 import { PlansModule } from '../plans/plans.module';
+import { ReferenceDataModule } from '../reference-data/reference-data.module';
 
 @Module({
   imports: [
     PlansModule,
+    ReferenceDataModule,
     TypeOrmModule.forFeature([
       Subscription,
       SubscriptionPayment,
