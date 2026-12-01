@@ -148,13 +148,16 @@ function buildMemoryDb() {
 
   const repoFor = (target: any): any => {
     const rows = list(target);
-    return {
+    const repo = {
       create: (input: any = {}) => {
         const row = { ...input };
         Object.defineProperty(row, ENTITY, { value: target, enumerable: false });
         return row;
       },
-      save: async (input: any) => {
+      save: async (input: any): Promise<any> => {
+        if (Array.isArray(input)) {
+          return Promise.all(input.map((row) => repo.save(row)));
+        }
         if (target === ProcedureTemplate && !input.familyId) {
           throw new Error("Field 'family_id' doesn't have a default value");
         }
@@ -199,10 +202,20 @@ function buildMemoryDb() {
         return qb;
       },
     };
+    return repo;
   };
 
   const em: any = {
     getRepository: repoFor,
+    createQueryBuilder: () => ({
+      insert: () => ({
+        into: (target: any) => ({
+          values: (rows: any[]) => ({
+            execute: async () => repoFor(target).save(rows),
+          }),
+        }),
+      }),
+    }),
     findOneBy: async (target: any, where: any) =>
       list(target).find((r) => match(r, where)) ?? null,
     findOneByOrFail: async (target: any, where: any) => {

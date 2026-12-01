@@ -45,6 +45,7 @@ const NON_BATCHABLE_CREATE_KINDS = new Set([
   'roles',
   'document_types',
   'procedure_types',
+  'procedure_templates',
 ]);
 const WRITE_CHUNK_SIZE = 100;
 const ROLE_PERMISSION_CHUNK_SIZE = 200;
@@ -410,6 +411,7 @@ export class ReferenceAdapter {
     const overrideSet = new Set(overrides);
     const result = { created: 0, updated: 0, preserved: 0, unchanged: 0 };
     const currencies: any[] = [];
+    const templatesToPublish = new Set<string>();
     const pendingSettings: Record<string, any> = {};
     const provenancesToInsert: Array<Record<string, any>> = [];
     const provenancesToUpdate: ReferenceProvenance[] = [];
@@ -576,6 +578,14 @@ export class ReferenceAdapter {
         revisionId,
         em,
       );
+      if (
+        item.kind === 'procedure_templates' &&
+        item.active &&
+        row?.id &&
+        row.lifecycleStatus === ProcedureTemplateLifecycle.DRAFT
+      ) {
+        templatesToPublish.add(String(row.id));
+      }
       snapshot.local.set(id, row);
       if (change.action === 'create') result.created++;
       else result.updated++;
@@ -670,6 +680,7 @@ export class ReferenceAdapter {
     const columns = new Set(meta.columns.map((c) => c.propertyName));
     const values: any = { ...item.values, tenant_id: cabinetId };
     delete values.permissions;
+    if (!columns.has('isActive')) delete values.isActive;
     if (item.kind === 'document_types')
       values.categories = (item.values.categories ?? []).map((key: string) => {
         const category = local.get('document_categories/' + key);
@@ -692,7 +703,8 @@ export class ReferenceAdapter {
           (target.status === 0 ||
             target.is_active === false ||
             target.is_active === 0 ||
-            target.isActive === false))
+            target.isActive === false ||
+            target.lifecycleStatus === ProcedureTemplateLifecycle.RETIRED))
       )
         throw new BadRequestException(
           'Dépendance indisponible : ' + itemId(link),
